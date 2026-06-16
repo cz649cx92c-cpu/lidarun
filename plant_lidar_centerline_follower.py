@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 CONTROL_ROOT = Path(__file__).resolve().parent.parent / "control"
 if str(CONTROL_ROOT) not in sys.path:
     sys.path.insert(0, str(CONTROL_ROOT))
@@ -80,6 +82,12 @@ class ControlState:
     steering: SteeringCommand
     io: IOCommand
     sequence: int = 0
+
+
+def _history_median(history: list[tuple[float, float]]) -> float:
+    if not history:
+        return 0.0
+    return float(np.median(np.asarray([value for _ts, value in history], dtype=np.float64)))
 
 
 class CommandSender:
@@ -364,10 +372,12 @@ class PlantRowFollower(Node):
         self.last_estimate = RowEstimate(found=False)
         self.last_good_row_width = float(args.row_width)
         self.last_found_time = 0.0
+        self.last_filtered_center_y = 0.0
         self.last_cmd_vx = 0.0
         self.last_cmd_wz = 0.0
         self.last_good_cmd = BodyCommand(gear=args.gear, vx=0.0, vy=0.0, wz=0.0)
         self.send_state = MotionSendState.create()
+        self.center_history: list[tuple[float, float]] = []
         self.row_cfg = RowFollowerConfig(
             row_width=float(args.row_width),
             min_row_width=float(args.min_row_width),
@@ -381,10 +391,15 @@ class PlantRowFollower(Node):
             bin_size=float(args.bin_size),
             min_points=int(args.min_points),
             min_bins=int(args.min_bins),
+            min_line_bins=int(args.min_line_bins),
+            min_side_points_per_bin=int(args.min_side_points_per_bin),
             center_deadband=float(args.center_deadband),
             left_percentile=float(args.left_percentile),
             right_percentile=float(args.right_percentile),
             sensor_yaw_deg=float(args.sensor_yaw_deg),
+            vehicle_half_width=0.5 * float(args.vehicle_width),
+            safety_margin=float(args.safety_margin),
+            center_jump_reject=float(args.center_jump_reject),
         )
         initial_gear = self._normalized_gear()
         self.sender = CommandSender(
@@ -418,13 +433,50 @@ class PlantRowFollower(Node):
 
     def _estimate_row(self, scan: LaserScan) -> RowEstimate:
         estimate, _debug = estimate_row(scan, self.row_cfg, self.last_good_row_width)
-        if estimate.found and estimate.row_width > 0.0:
-            self.last_good_row_width = float(estimate.row_width)
+        now = time.monotonic()
+        window_s = float(self.args.history_window_s)
+        self.center_history = [(ts, value) for ts, value in self.center_history if now - ts <= window_s]
+
+        if not estimate.found:
+            return estimate
+
+        self.last_good_row_width = float(estimate.row_width or self.last_good_row_width)
+        raw_center_y = float(estimate.raw_center_y)
+        if abs(raw_center_y) > float(self.args.center_y_reject_abs):
+            estimate.found = False
+            estimate.mode = "reject"
+            estimate.reject_reason = "raw_center_out_of_range"
+            return estimate
+
+        self.center_history.append((now, raw_center_y))
+        if len(self.center_history) < int(self.args.min_center_history):
+            estimate.found = False
+            estimate.mode = "reject"
+            estimate.reject_reason = "candidate_history_too_short"
+            return estimate
+
+        history_center_y = _history_median(self.center_history)
+        filtered_center_y = float(self.args.center_y_alpha) * float(self.last_filtered_center_y) + (
+            1.0 - float(self.args.center_y_alpha)
+        ) * history_center_y
+        max_jump = float(self.args.center_y_max_jump)
+        if abs(filtered_center_y - float(self.last_filtered_center_y)) > max_jump:
+            filtered_center_y = float(self.last_filtered_center_y) + math.copysign(max_jump, filtered_center_y - float(self.last_filtered_center_y))
+
+        if abs(filtered_center_y) > float(self.args.center_y_reject_abs):
+            estimate.found = False
+            estimate.mode = "reject"
+            estimate.reject_reason = "filtered_center_out_of_range"
+            return estimate
+
+        estimate.raw_center_y = history_center_y
+        estimate.center_y = filtered_center_y
+        self.last_filtered_center_y = filtered_center_y
         return estimate
 
     def _make_command(self, estimate: RowEstimate) -> BodyCommand:
         mode = str(estimate.mode or "")
-        one_side_mode = mode in {"left_only", "right_only"}
+        one_side_mode = mode in {"left_only", "right_only", "single_side"}
 
         k_lat = float(self.args.k_lat)
         k_heading = float(self.args.k_heading)
@@ -449,6 +501,9 @@ class PlantRowFollower(Node):
         slow_ratio *= max(0.35, 1.0 - min(1.0, abs(estimate.heading_rad) / max(0.01, self.args.slow_heading_rad)))
         vx = target_speed * slow_ratio
         vx = max(float(self.args.min_speed), min(target_speed, vx))
+
+        if estimate.reject_reason:
+            return BodyCommand(gear=self.args.gear, vx=0.0, vy=0.0, wz=0.0)
 
         safe_half_width = max(
             0.0,
@@ -564,11 +619,15 @@ class PlantRowFollower(Node):
         payload = {
             "found": estimate.found,
             "mode": estimate.mode,
+            "raw_center_y_m": round(float(estimate.raw_center_y), 4),
+            "filtered_center_y_m": round(float(estimate.center_y), 4),
             "center_y_m": round(float(estimate.center_y), 4),
             "heading_deg": round(math.degrees(float(estimate.heading_rad)), 3),
             "row_width_m": round(float(estimate.row_width), 4),
             "left_bins": int(estimate.left_bins),
             "right_bins": int(estimate.right_bins),
+            "candidate_bins": int(estimate.candidate_bins),
+            "reject_reason": estimate.reject_reason,
             "last_good_row_width_m": round(float(self.last_good_row_width), 4),
             "cmd_vx_mps": round(float(self.last_cmd_vx), 4),
             "cmd_wz_rad_s": round(float(self.last_cmd_wz), 4),
@@ -598,32 +657,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--bitrate", type=int, default=500000)
     parser.add_argument("--gear", default="4t4d", choices=["neutral", "4t4d", "crab", "6", "8"])
-    parser.add_argument("--speed", type=float, default=0.08)
+    parser.add_argument("--speed", type=float, default=0.04)
     parser.add_argument("--min-speed", type=float, default=0.04)
-    parser.add_argument("--max-wz", type=float, default=1.2)
-    parser.add_argument("--k-lat", type=float, default=1.2)
-    parser.add_argument("--k-heading", type=float, default=0.45)
+    parser.add_argument("--max-wz", type=float, default=0.5)
+    parser.add_argument("--k-lat", type=float, default=0.5)
+    parser.add_argument("--k-heading", type=float, default=0.0)
     parser.add_argument("--row-width", type=float, default=0.60)
     parser.add_argument("--vehicle-width", type=float, default=0.40)
     parser.add_argument("--min-row-width", type=float, default=0.48)
     parser.add_argument("--max-row-width", type=float, default=0.78)
-    parser.add_argument("--lookahead-x", type=float, default=0.75)
+    parser.add_argument("--lookahead-x", type=float, default=0.60)
     parser.add_argument("--forward-min", type=float, default=0.15)
-    parser.add_argument("--forward-max", type=float, default=1.60)
+    parser.add_argument("--forward-max", type=float, default=1.20)
     parser.add_argument("--lateral-limit", type=float, default=0.75)
     parser.add_argument("--range-min", type=float, default=0.05)
     parser.add_argument("--range-max", type=float, default=6.0)
     parser.add_argument("--bin-size", type=float, default=0.20)
-    parser.add_argument("--min-points", type=int, default=16)
+    parser.add_argument("--min-points", type=int, default=8)
     parser.add_argument("--min-bins", type=int, default=2)
+    parser.add_argument("--min-line-bins", type=int, default=4)
+    parser.add_argument("--min-side-points-per-bin", type=int, default=2)
     parser.add_argument("--center-deadband", type=float, default=0.03)
-    parser.add_argument("--left-percentile", type=float, default=20.0)
-    parser.add_argument("--right-percentile", type=float, default=80.0)
+    parser.add_argument("--left-percentile", type=float, default=30.0)
+    parser.add_argument("--right-percentile", type=float, default=70.0)
     parser.add_argument("--sensor-yaw-deg", type=float, default=180.0)
     parser.add_argument("--slow-error-y", type=float, default=0.04)
     parser.add_argument("--stop-error-y", type=float, default=0.065)
     parser.add_argument("--slow-heading-rad", type=float, default=0.18)
     parser.add_argument("--safety-margin", type=float, default=0.03)
+    parser.add_argument("--center-jump-reject", type=float, default=0.16)
+    parser.add_argument("--center-y-reject-abs", type=float, default=0.16)
     parser.add_argument("--one-side-speed-scale", type=float, default=0.55)
     parser.add_argument("--one-side-wz-scale", type=float, default=0.35)
     parser.add_argument("--one-side-lat-scale", type=float, default=0.75)
@@ -633,6 +696,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--control-period", type=float, default=0.05)
     parser.add_argument("--status-period", type=float, default=0.20)
     parser.add_argument("--scan-timeout", type=float, default=0.30)
+    parser.add_argument("--history-window-s", type=float, default=0.40)
+    parser.add_argument("--min-center-history", type=int, default=2)
+    parser.add_argument("--center-y-alpha", type=float, default=0.75)
+    parser.add_argument("--center-y-max-jump", type=float, default=0.08)
     parser.add_argument("--lost-hold-s", type=float, default=0.15)
     parser.add_argument("--lost-hold-speed-scale", type=float, default=0.35)
     parser.add_argument("--lost-hold-wz-scale", type=float, default=0.0)

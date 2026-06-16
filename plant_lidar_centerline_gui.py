@@ -15,8 +15,6 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parent
 CONTROL_ROOT = ROOT.parent / "control"
 ROS_SETUP = Path("/opt/ros/humble/setup.bash")
@@ -67,51 +65,6 @@ WORKSPACE_SETUP = ROOT.parent / "install" / "setup.bash"
 DISPLAY_RANGE_FRONT_M = 3.0
 DISPLAY_RANGE_BACK_M = 0.2
 DISPLAY_RANGE_SIDE_M = 3.0
-
-
-def _smooth_series(prev: np.ndarray | list, curr: np.ndarray | list, alpha: float = 0.7) -> np.ndarray:
-    prev_arr = np.asarray(prev, dtype=np.float64)
-    curr_arr = np.asarray(curr, dtype=np.float64)
-    if curr_arr.size == 0:
-        return curr_arr.reshape((-1, 2)) if curr_arr.ndim != 2 else curr_arr
-    if curr_arr.ndim != 2:
-        curr_arr = curr_arr.reshape((-1, 2))
-    if prev_arr.size == 0:
-        return curr_arr.copy()
-    if prev_arr.ndim != 2:
-        prev_arr = prev_arr.reshape((-1, 2))
-    if len(prev_arr) != len(curr_arr):
-        return curr_arr.copy()
-    if not np.allclose(prev_arr[:, 0], curr_arr[:, 0], atol=1e-6):
-        return curr_arr.copy()
-    return alpha * prev_arr + (1.0 - alpha) * curr_arr
-
-
-def _merge_history_points(history: list[tuple[float, np.ndarray]], max_x_gap: float = 0.10) -> np.ndarray:
-    if not history:
-        return np.empty((0, 2), dtype=np.float64)
-    items: list[list[float]] = []
-    for _ts, points in history:
-        arr = np.asarray(points, dtype=np.float64)
-        if arr.size == 0:
-            continue
-        if arr.ndim != 2:
-            arr = arr.reshape((-1, 2))
-        for point in arr:
-            items.append([float(point[0]), float(point[1])])
-    if not items:
-        return np.empty((0, 2), dtype=np.float64)
-    merged = np.asarray(items, dtype=np.float64)
-    merged = merged[np.argsort(merged[:, 0])]
-    fused: list[list[float]] = []
-    for point in merged:
-        if fused and abs(float(point[0]) - float(fused[-1][0])) <= max_x_gap:
-            fused[-1][0] = 0.5 * (float(fused[-1][0]) + float(point[0]))
-            fused[-1][1] = 0.5 * (float(fused[-1][1]) + float(point[1]))
-        else:
-            fused.append([float(point[0]), float(point[1])])
-    return np.asarray(fused, dtype=np.float64)
-
 class VehicleSender:
     def __init__(self, interface: str, channel: str, bitrate: int, gear: str, period_s: float) -> None:
         self.controller = FWMiniController(interface, channel, bitrate)
@@ -210,13 +163,16 @@ class PlantLidarGUI:
         self.lidar_log_lock = threading.Lock()
         self.lidar_log_lines: list[str] = []
         self.latest_row_payload: dict | None = None
-        self.latest_debug = RowDebugData(raw_points=[], web_points=[], points=[], left_points=[], right_points=[])
+        self.latest_debug = RowDebugData(
+            raw_points=[],
+            web_points=[],
+            points=[],
+            left_points=[],
+            right_points=[],
+            center_points=[],
+        )
         self.latest_estimate = RowEstimate(found=False)
         self.last_good_row_width = float(args.row_width)
-        self.display_left_points = np.empty((0, 2), dtype=np.float64)
-        self.display_right_points = np.empty((0, 2), dtype=np.float64)
-        self.left_history: list[tuple[float, np.ndarray]] = []
-        self.right_history: list[tuple[float, np.ndarray]] = []
         self.scan_probe: ScanProbe | None = None
         self.scan_executor: SingleThreadedExecutor | None = None
         self.scan_thread: threading.Thread | None = None
@@ -516,16 +472,26 @@ class PlantLidarGUI:
                 f"--speed {float(self.auto_speed_var.get().strip())} "
                 f"--k-lat {float(self.k_lat_var.get().strip())} "
                 f"--k-heading {float(self.k_heading_var.get().strip())} "
+                f"--lookahead-x 0.6 "
                 f"--forward-max {float(self.forward_max_var.get().strip())} "
                 f"--sensor-yaw-deg {float(self.sensor_yaw_deg_var.get().strip())} "
                 f"--max-wz {float(self.max_wz_var.get().strip())} "
                 f"--vehicle-width 0.40 "
+                f"--min-points 8 "
                 f"--min-bins 2 "
+                f"--min-line-bins 4 "
+                f"--min-side-points-per-bin 2 "
                 f"--min-speed 0.04 "
                 f"--slow-error-y 0.04 "
                 f"--stop-error-y 0.065 "
                 f"--slow-heading-rad 0.18 "
-                f"--safety-margin 0.03 "
+                f"--safety-margin 0.04 "
+                f"--history-window-s 0.4 "
+                f"--min-center-history 2 "
+                f"--center-y-alpha 0.75 "
+                f"--center-y-max-jump 0.08 "
+                f"--center-y-reject-abs 0.16 "
+                f"--center-jump-reject 0.16 "
                 f"--one-side-speed-scale 0.55 "
                 f"--one-side-wz-scale 0.35 "
                 f"--one-side-lat-scale 0.75 "
@@ -670,9 +636,9 @@ class PlantLidarGUI:
                 "Row: "
                 f"found={payload.get('found')} "
                 f"mode={payload.get('mode')} "
-                f"center_y={payload.get('center_y_m')} "
-                f"heading_deg={payload.get('heading_deg')} "
-                f"row_width={payload.get('row_width_m')}"
+                f"raw_center_y={payload.get('raw_center_y_m')} "
+                f"filtered_center_y={payload.get('filtered_center_y_m')} "
+                f"reject_reason={payload.get('reject_reason')}"
             )
             self.latest_row_payload = payload
 
@@ -699,17 +665,10 @@ class PlantLidarGUI:
         self.root.mainloop()
         return 0
 
-    def _clear_boundary_history(self) -> None:
-        self.left_history = []
-        self.right_history = []
-        self.display_left_points = np.empty((0, 2), dtype=np.float64)
-        self.display_right_points = np.empty((0, 2), dtype=np.float64)
-
     def start_lidar(self) -> None:
         if self.lidar_process is not None and self.lidar_process.poll() is None:
             self.lidar_state_var.set("Lidar already running")
             return
-        self._clear_boundary_history()
         port_name = self._detect_lidar_port()
         if not port_name:
             self.lidar_state_var.set("Lidar port not found")
@@ -747,7 +706,6 @@ class PlantLidarGUI:
         threading.Thread(target=self._read_lidar_output, daemon=True).start()
 
     def stop_lidar(self) -> None:
-        self._clear_boundary_history()
         if self.lidar_process is None:
             self.lidar_state_var.set("Lidar stopped")
             return
@@ -862,12 +820,17 @@ class PlantLidarGUI:
             range_min=0.05,
             range_max=6.0,
             bin_size=0.20,
-            min_points=16,
+            min_points=8,
             min_bins=2,
+            min_line_bins=4,
+            min_side_points_per_bin=2,
             center_deadband=0.03,
-            left_percentile=20.0,
-            right_percentile=80.0,
+            left_percentile=30.0,
+            right_percentile=70.0,
             sensor_yaw_deg=float(self.sensor_yaw_deg_var.get().strip()),
+            vehicle_half_width=0.20,
+            safety_margin=0.04,
+            center_jump_reject=0.16,
         )
 
     def _refresh_scan_plot(self) -> None:
@@ -894,45 +857,21 @@ class PlantLidarGUI:
         self.latest_debug = debug
         if estimate.found and estimate.row_width > 0.0:
             self.last_good_row_width = float(estimate.row_width)
-        now = time.monotonic()
-        if len(debug.left_points) > 0:
-            self.left_history.append((now, np.asarray(debug.left_points, dtype=np.float64).copy()))
-        if len(debug.right_points) > 0:
-            self.right_history.append((now, np.asarray(debug.right_points, dtype=np.float64).copy()))
-        history_window_s = 0.70
-        self.left_history = [(ts, pts) for ts, pts in self.left_history if now - ts <= history_window_s]
-        self.right_history = [(ts, pts) for ts, pts in self.right_history if now - ts <= history_window_s]
-        merged_left = _merge_history_points(self.left_history, max_x_gap=0.10)
-        merged_right = _merge_history_points(self.right_history, max_x_gap=0.10)
-        self.display_left_points = _smooth_series(self.display_left_points, merged_left, alpha=0.72)
-        self.display_right_points = _smooth_series(self.display_right_points, merged_right, alpha=0.72)
-        if len(merged_left) == 0:
-            self.display_left_points = np.empty((0, 2), dtype=np.float64)
-        if len(merged_right) == 0:
-            self.display_right_points = np.empty((0, 2), dtype=np.float64)
         sparse_web_points = debug.web_points[::2] if len(debug.web_points) > 80 else debug.web_points
         self._draw_points(sparse_web_points, width, height, "#475569", 2)
         self._draw_points(debug.points, width, height, "#60a5fa", 2)
-        self._draw_points(self.display_left_points, width, height, "#22c55e", 4)
-        self._draw_points(self.display_right_points, width, height, "#f97316", 4)
-        if estimate.left_line is not None:
-            self._draw_line(estimate.left_line, width, height, "#22c55e", 2)
-        elif len(self.display_left_points) >= 2:
-            self._draw_polyline(self.display_left_points, width, height, "#22c55e", 2)
-        if estimate.right_line is not None:
-            self._draw_line(estimate.right_line, width, height, "#f97316", 2)
-        elif len(self.display_right_points) >= 2:
-            self._draw_polyline(self.display_right_points, width, height, "#f97316", 2)
-        if estimate.center_line is not None:
-            self._draw_line(estimate.center_line, width, height, "#f43f5e", 3)
+        self._draw_points(debug.left_points, width, height, "#22c55e", 4)
+        self._draw_points(debug.right_points, width, height, "#f97316", 4)
+        self._draw_points(debug.center_points, width, height, "#f43f5e", 4)
+        self._draw_target_point(estimate, width, height)
         self._draw_vehicle(width, height)
         self.row_state_var.set(
             "Row: "
             f"found={estimate.found} "
             f"mode={estimate.mode} "
-            f"center_y={estimate.center_y:+.3f} "
-            f"heading_deg={math.degrees(estimate.heading_rad):+.2f} "
-            f"row_width={estimate.row_width:.3f}"
+            f"raw_center_y={estimate.raw_center_y:+.3f} "
+            f"filtered_center_y={estimate.center_y:+.3f} "
+            f"reject_reason={estimate.reject_reason or '-'}"
         )
         if debug.raw_points.size > 0 and debug.points.size == 0:
             self.row_state_var.set(
@@ -969,9 +908,9 @@ class PlantLidarGUI:
         entries = [
             ("raw scan", "#334155"),
             ("front window", "#60a5fa"),
-            ("left edge", "#22c55e"),
-            ("right edge", "#f97316"),
-            ("centerline", "#f43f5e"),
+            ("left inner", "#22c55e"),
+            ("right inner", "#f97316"),
+            ("center candidate", "#f43f5e"),
         ]
         x = width - 130
         y = 14
@@ -1010,6 +949,12 @@ class PlantLidarGUI:
             coords.extend([x, y])
         self.plot_canvas.create_line(*coords, fill=color, width=line_width)
 
+    def _draw_target_point(self, estimate: RowEstimate, width: int, height: int) -> None:
+        if not estimate.found:
+            return
+        x, y = self._project(float(self._row_cfg().lookahead_x), float(estimate.center_y), width, height)
+        self.plot_canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill="#f43f5e", outline="")
+
     def _project(self, x_m: float, y_m: float, width: int, height: int) -> tuple[float, float]:
         meters_to_pixels = self._meters_to_pixels(width, height)
         robot_center_x = width * 0.5
@@ -1046,11 +991,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scan-topic", default="/scan")
     parser.add_argument("--status-topic", default="/plant_row/status")
     parser.add_argument("--row-width", type=float, default=0.60)
-    parser.add_argument("--auto-speed", type=float, default=0.08)
-    parser.add_argument("--k-lat", type=float, default=1.20)
-    parser.add_argument("--k-heading", type=float, default=0.45)
-    parser.add_argument("--forward-max", type=float, default=1.60)
-    parser.add_argument("--max-wz", type=float, default=1.2)
+    parser.add_argument("--auto-speed", type=float, default=0.04)
+    parser.add_argument("--k-lat", type=float, default=0.50)
+    parser.add_argument("--k-heading", type=float, default=0.00)
+    parser.add_argument("--forward-max", type=float, default=1.20)
+    parser.add_argument("--max-wz", type=float, default=0.5)
     parser.add_argument("--sensor-yaw-deg", type=float, default=180.0)
     parser.add_argument("--auto-reverse", action="store_true")
     return parser.parse_args()
