@@ -373,8 +373,10 @@ class PlantRowFollower(Node):
         self.last_good_row_width = float(args.row_width)
         self.last_found_time = 0.0
         self.last_filtered_center_y = 0.0
+        self.last_error_y = 0.0
         self.last_cmd_vx = 0.0
         self.last_cmd_wz = 0.0
+        self.last_debug: dict[str, Any] = {}
         self.last_good_cmd = BodyCommand(gear=args.gear, vx=0.0, vy=0.0, wz=0.0)
         self.send_state = MotionSendState.create()
         self.center_history: list[tuple[float, float]] = []
@@ -479,31 +481,50 @@ class PlantRowFollower(Node):
         one_side_mode = mode in {"left_only", "right_only", "single_side"}
 
         k_lat = float(self.args.k_lat)
+        k_d = float(self.args.k_d)
         k_heading = float(self.args.k_heading)
-        max_wz_rad = math.radians(float(self.args.max_wz))
+        max_wz_deg = min(abs(float(self.args.max_wz_deg)), 5.0)
+        max_wz_rad = math.radians(max_wz_deg)
+        min_wz_deg = min(abs(float(self.args.min_wz_deg)), max_wz_deg)
         target_speed = float(self.args.speed)
+        center_y_target = float(self.args.center_y_target)
+        error_y = float(estimate.center_y - center_y_target)
+        d_error_y = (error_y - float(self.last_error_y)) / max(0.02, float(self.args.control_period))
+        stop_reason = ""
+        heading_valid = abs(float(estimate.heading_rad)) > 1e-9
 
         if one_side_mode:
             k_lat *= float(self.args.one_side_lat_scale)
             k_heading *= float(self.args.one_side_heading_scale)
             max_wz_rad *= float(self.args.one_side_wz_scale)
             target_speed *= float(self.args.one_side_speed_scale)
+        speed_after_one_side = target_speed
 
-        lateral_term = k_lat * float(estimate.center_y)
-        heading_term = k_heading * float(estimate.heading_rad)
-        wz = lateral_term + heading_term
+        if abs(error_y) <= float(self.args.control_deadband_y):
+            error_y = 0.0
+            d_error_y = 0.0
+
+        lateral_term = k_lat * error_y
+        d_term = k_d * d_error_y
+        heading_term = (k_heading * float(estimate.heading_rad)) if heading_valid else 0.0
+        wz = lateral_term + d_term + heading_term
         direction_sign = -1.0 if self.args.reverse else 1.0
         wz *= direction_sign
+        wz_raw_deg = math.degrees(wz)
+        if abs(error_y) > 0.0 and abs(wz_raw_deg) < min_wz_deg:
+            wz = math.radians(min_wz_deg) * (1.0 if wz >= 0.0 else -1.0)
         wz = max(-max_wz_rad, min(max_wz_rad, wz))
+        wz_limited_deg = math.degrees(wz)
 
         slow_ratio = 1.0
-        slow_ratio *= max(0.25, 1.0 - min(1.0, abs(estimate.center_y) / max(0.01, self.args.slow_error_y)))
-        slow_ratio *= max(0.35, 1.0 - min(1.0, abs(estimate.heading_rad) / max(0.01, self.args.slow_heading_rad)))
+        slow_ratio *= max(0.25, 1.0 - min(1.0, abs(error_y) / max(0.01, self.args.slow_error_y)))
         vx = target_speed * slow_ratio
         vx = max(float(self.args.min_speed), min(target_speed, vx))
 
         if estimate.reject_reason:
-            return BodyCommand(gear=self.args.gear, vx=0.0, vy=0.0, wz=0.0)
+            stop_reason = f"reject:{estimate.reject_reason}"
+            vx = 0.0
+            wz = 0.0
 
         safe_half_width = max(
             0.0,
@@ -515,13 +536,44 @@ class PlantRowFollower(Node):
         if one_side_mode:
             stop_error_y = float(self.args.one_side_stop_error_y)
             active_safety_stop_band = max(active_safety_stop_band, float(self.args.one_side_safety_stop_band))
-        if abs(estimate.center_y) > stop_error_y or (
-            active_safety_stop_band > 0.0 and abs(estimate.center_y) > active_safety_stop_band
-        ):
+        if abs(error_y) > stop_error_y:
+            stop_reason = "stop_error_y"
+            vx = 0.0
+            wz = 0.0
+        elif active_safety_stop_band > 0.0 and abs(error_y) > active_safety_stop_band:
+            stop_reason = "safety_band"
             vx = 0.0
             wz = 0.0
         if self.args.reverse:
             vx = -vx
+
+        self.last_error_y = error_y
+        self.last_debug = {
+            "raw_center_y": float(estimate.raw_center_y),
+            "filtered_center_y": float(estimate.center_y),
+            "center_y_target": center_y_target,
+            "error_y": error_y,
+            "d_error_y": d_error_y,
+            "mode": mode,
+            "reject_reason": estimate.reject_reason,
+            "row_width": float(estimate.row_width),
+            "left_bins": int(estimate.left_bins),
+            "right_bins": int(estimate.right_bins),
+            "candidate_bins": int(estimate.candidate_bins),
+            "k_lat": k_lat,
+            "k_heading": k_heading if heading_valid else 0.0,
+            "target_speed": float(self.args.speed),
+            "speed_after_one_side": speed_after_one_side,
+            "slow_ratio": slow_ratio,
+            "final_vx": vx,
+            "final_wz_rad": wz,
+            "final_wz_deg": math.degrees(wz),
+            "wz_raw_deg": wz_raw_deg,
+            "wz_limited_deg": wz_limited_deg,
+            "min_wz_deg": min_wz_deg,
+            "max_wz_deg": max_wz_deg,
+            "stop_reason": stop_reason,
+        }
 
         return BodyCommand(gear=self.args.gear, vx=vx, vy=0.0, wz=wz)
 
@@ -574,7 +626,8 @@ class PlantRowFollower(Node):
         if now - self.send_state.last_cmd_log_ts >= 0.5:
             self.get_logger().info(
                 "drive "
-                f"gear={gear} gear_code={_gear_code_for_log(gear)} vx={vx:+.3f} wz={wz:+.3f} "
+                f"gear={gear} gear_code={_gear_code_for_log(gear)} vx={vx:+.3f} "
+                f"wz_rad={wz:+.3f} wz_deg={math.degrees(wz):+.3f} max_wz_deg={min(abs(float(self.args.max_wz_deg)), 5.0):.3f} "
                 f"unlock={unlock_now} fb_unlock={reported_unlock_ok} "
                 f"fb_body_gear={body_feedback_gear or '-'} fb_steer_gear={steering_feedback_gear or '-'} "
                 f"fb_vx={fb_vx:+.3f} fb_wz={fb_wz:+.3f}"
@@ -631,10 +684,46 @@ class PlantRowFollower(Node):
             "last_good_row_width_m": round(float(self.last_good_row_width), 4),
             "cmd_vx_mps": round(float(self.last_cmd_vx), 4),
             "cmd_wz_rad_s": round(float(self.last_cmd_wz), 4),
+            "cmd_wz_deg_s": round(math.degrees(float(self.last_cmd_wz)), 4),
+            "max_wz_deg": round(min(abs(float(self.args.max_wz_deg)), 5.0), 4),
         }
         text = json.dumps(payload, ensure_ascii=True)
         self.status_pub.publish(String(data=text))
         print(text, flush=True)
+        if self.last_debug:
+            print(
+                "[debug] "
+                + json.dumps(
+                    {
+                        "raw_center_y": round(float(self.last_debug.get("raw_center_y", 0.0)), 4),
+                        "filtered_center_y": round(float(self.last_debug.get("filtered_center_y", 0.0)), 4),
+                        "center_y_target": round(float(self.last_debug.get("center_y_target", 0.0)), 4),
+                        "error_y": round(float(self.last_debug.get("error_y", 0.0)), 4),
+                        "d_error_y": round(float(self.last_debug.get("d_error_y", 0.0)), 4),
+                        "mode": self.last_debug.get("mode", ""),
+                        "reject_reason": self.last_debug.get("reject_reason", ""),
+                        "row_width": round(float(self.last_debug.get("row_width", 0.0)), 4),
+                        "left_bins": int(self.last_debug.get("left_bins", 0)),
+                        "right_bins": int(self.last_debug.get("right_bins", 0)),
+                        "candidate_bins": int(self.last_debug.get("candidate_bins", 0)),
+                        "k_lat": round(float(self.last_debug.get("k_lat", 0.0)), 4),
+                        "k_heading": round(float(self.last_debug.get("k_heading", 0.0)), 4),
+                        "target_speed": round(float(self.last_debug.get("target_speed", 0.0)), 4),
+                        "speed_after_one_side": round(float(self.last_debug.get("speed_after_one_side", 0.0)), 4),
+                        "slow_ratio": round(float(self.last_debug.get("slow_ratio", 0.0)), 4),
+                        "final_vx": round(float(self.last_debug.get("final_vx", 0.0)), 4),
+                        "final_wz_rad": round(float(self.last_debug.get("final_wz_rad", 0.0)), 4),
+                        "final_wz_deg": round(float(self.last_debug.get("final_wz_deg", 0.0)), 4),
+                        "wz_raw_deg": round(float(self.last_debug.get("wz_raw_deg", 0.0)), 4),
+                        "wz_limited_deg": round(float(self.last_debug.get("wz_limited_deg", 0.0)), 4),
+                        "min_wz_deg": round(float(self.last_debug.get("min_wz_deg", 0.0)), 4),
+                        "max_wz_deg": round(float(self.last_debug.get("max_wz_deg", 0.0)), 4),
+                        "stop_reason": self.last_debug.get("stop_reason", ""),
+                    },
+                    ensure_ascii=True,
+                ),
+                flush=True,
+            )
 
     def stop(self) -> None:
         if self._stopping:
@@ -659,9 +748,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gear", default="4t4d", choices=["neutral", "4t4d", "crab", "6", "8"])
     parser.add_argument("--speed", type=float, default=0.04)
     parser.add_argument("--min-speed", type=float, default=0.04)
-    parser.add_argument("--max-wz", type=float, default=0.5)
-    parser.add_argument("--k-lat", type=float, default=0.5)
+    parser.add_argument("--max-wz-deg", type=float, default=5.0)
+    parser.add_argument("--k-lat", type=float, default=2.0)
+    parser.add_argument("--k-d", type=float, default=0.0)
     parser.add_argument("--k-heading", type=float, default=0.0)
+    parser.add_argument("--center-y-target", type=float, default=0.0)
     parser.add_argument("--row-width", type=float, default=0.60)
     parser.add_argument("--vehicle-width", type=float, default=0.40)
     parser.add_argument("--min-row-width", type=float, default=0.48)
@@ -684,6 +775,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slow-error-y", type=float, default=0.04)
     parser.add_argument("--stop-error-y", type=float, default=0.065)
     parser.add_argument("--slow-heading-rad", type=float, default=0.18)
+    parser.add_argument("--control-deadband-y", type=float, default=0.004)
     parser.add_argument("--safety-margin", type=float, default=0.03)
     parser.add_argument("--center-jump-reject", type=float, default=0.16)
     parser.add_argument("--center-y-reject-abs", type=float, default=0.16)
@@ -700,6 +792,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-center-history", type=int, default=2)
     parser.add_argument("--center-y-alpha", type=float, default=0.75)
     parser.add_argument("--center-y-max-jump", type=float, default=0.08)
+    parser.add_argument("--min-wz-deg", type=float, default=0.3)
     parser.add_argument("--lost-hold-s", type=float, default=0.15)
     parser.add_argument("--lost-hold-speed-scale", type=float, default=0.35)
     parser.add_argument("--lost-hold-wz-scale", type=float, default=0.0)

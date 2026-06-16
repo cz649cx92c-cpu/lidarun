@@ -192,7 +192,7 @@ class PlantLidarGUI:
         self.k_lat_var = tk.StringVar(value=f"{args.k_lat:.2f}")
         self.k_heading_var = tk.StringVar(value=f"{args.k_heading:.2f}")
         self.forward_max_var = tk.StringVar(value=f"{args.forward_max:.2f}")
-        self.max_wz_var = tk.StringVar(value=f"{args.max_wz:.2f}")
+        self.max_wz_deg_var = tk.StringVar(value=f"{args.max_wz_deg:.2f}")
         self.sensor_yaw_deg_var = tk.StringVar(value=f"{args.sensor_yaw_deg:.1f}")
         self.auto_reverse_var = tk.BooleanVar(value=bool(args.auto_reverse))
 
@@ -346,7 +346,7 @@ class PlantLidarGUI:
             ("k_lat", self.k_lat_var),
             ("k_heading", self.k_heading_var),
             ("Forward max m", self.forward_max_var),
-            ("Max wz (deg/s)", self.max_wz_var),
+            ("Max wz deg/s", self.max_wz_deg_var),
             ("Sensor yaw deg", self.sensor_yaw_deg_var),
         ]
         for idx, (label, var) in enumerate(items):
@@ -471,17 +471,21 @@ class PlantLidarGUI:
                 f"--row-width {float(self.row_width_var.get().strip())} "
                 f"--speed {float(self.auto_speed_var.get().strip())} "
                 f"--k-lat {float(self.k_lat_var.get().strip())} "
+                f"--k-d 0.0 "
                 f"--k-heading {float(self.k_heading_var.get().strip())} "
+                f"--center-y-target 0.0 "
                 f"--lookahead-x 0.6 "
                 f"--forward-max {float(self.forward_max_var.get().strip())} "
                 f"--sensor-yaw-deg {float(self.sensor_yaw_deg_var.get().strip())} "
-                f"--max-wz {float(self.max_wz_var.get().strip())} "
+                f"--max-wz-deg {min(abs(float(self.max_wz_deg_var.get().strip())), 5.0)} "
+                f"--min-wz-deg 0.3 "
                 f"--vehicle-width 0.40 "
                 f"--min-points 8 "
                 f"--min-bins 2 "
                 f"--min-line-bins 4 "
                 f"--min-side-points-per-bin 2 "
                 f"--min-speed 0.04 "
+                f"--control-deadband-y 0.004 "
                 f"--slow-error-y 0.04 "
                 f"--stop-error-y 0.065 "
                 f"--slow-heading-rad 0.18 "
@@ -992,10 +996,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--status-topic", default="/plant_row/status")
     parser.add_argument("--row-width", type=float, default=0.60)
     parser.add_argument("--auto-speed", type=float, default=0.04)
-    parser.add_argument("--k-lat", type=float, default=0.50)
+    parser.add_argument("--k-lat", type=float, default=2.00)
     parser.add_argument("--k-heading", type=float, default=0.00)
     parser.add_argument("--forward-max", type=float, default=1.20)
-    parser.add_argument("--max-wz", type=float, default=0.5)
+    parser.add_argument("--max-wz-deg", type=float, default=5.0)
     parser.add_argument("--sensor-yaw-deg", type=float, default=180.0)
     parser.add_argument("--auto-reverse", action="store_true")
     return parser.parse_args()
