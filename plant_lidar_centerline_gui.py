@@ -65,6 +65,36 @@ WORKSPACE_SETUP = ROOT.parent / "install" / "setup.bash"
 DISPLAY_RANGE_FRONT_M = 3.0
 DISPLAY_RANGE_BACK_M = 0.2
 DISPLAY_RANGE_SIDE_M = 3.0
+
+
+def ensure_can_interface_up(channel: str, bitrate: int) -> tuple[bool, list[str]]:
+    logs: list[str] = []
+    operstate_path = Path(f"/sys/class/net/{channel}/operstate")
+    try:
+        state = operstate_path.read_text(encoding="utf-8").strip().lower()
+    except Exception:
+        logs.append(f"{channel} was not found on this system.")
+        return False, logs
+    if state in {"up", "unknown"}:
+        logs.append(f"{channel} is already up.")
+        return True, logs
+    logs.append(f"{channel} is {state}. Bringing it up at {bitrate} bitrate...")
+    cmds = [
+        ["sudo", "ip", "link", "set", channel, "down"],
+        ["sudo", "ip", "link", "set", channel, "up", "type", "can", "bitrate", str(int(bitrate))],
+    ]
+    for cmd in cmds:
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        if result.returncode != 0:
+            logs.append(f"Failed to run: {' '.join(cmd)}")
+            output = (result.stdout or "").strip()
+            if output:
+                logs.append(output)
+            return False, logs
+    logs.append(f"{channel} is now up.")
+    return True, logs
+
+
 class VehicleSender:
     def __init__(self, interface: str, channel: str, bitrate: int, gear: str, period_s: float) -> None:
         self.controller = FWMiniController(interface, channel, bitrate)
@@ -170,6 +200,9 @@ class PlantLidarGUI:
             left_points=[],
             right_points=[],
             center_points=[],
+            virtual_left_points=[],
+            virtual_right_points=[],
+            virtual_center_points=[],
         )
         self.latest_estimate = RowEstimate(found=False)
         self.last_good_row_width = float(args.row_width)
@@ -191,8 +224,12 @@ class PlantLidarGUI:
         self.auto_speed_var = tk.StringVar(value=f"{args.auto_speed:.2f}")
         self.k_lat_var = tk.StringVar(value=f"{args.k_lat:.2f}")
         self.k_heading_var = tk.StringVar(value=f"{args.k_heading:.2f}")
+        self.center_y_target_var = tk.StringVar(value=f"{args.center_y_target:.2f}")
         self.forward_max_var = tk.StringVar(value=f"{args.forward_max:.2f}")
         self.max_wz_deg_var = tk.StringVar(value=f"{args.max_wz_deg:.2f}")
+        self.max_heading_wz_deg_var = tk.StringVar(value=f"{args.max_heading_wz_deg:.2f}")
+        self.heading_conflict_error_y_var = tk.StringVar(value=f"{args.heading_conflict_error_y:.3f}")
+        self.heading_conflict_scale_var = tk.StringVar(value=f"{args.heading_conflict_scale:.2f}")
         self.sensor_yaw_deg_var = tk.StringVar(value=f"{args.sensor_yaw_deg:.1f}")
         self.auto_reverse_var = tk.BooleanVar(value=bool(args.auto_reverse))
 
@@ -345,8 +382,12 @@ class PlantLidarGUI:
             ("Auto speed m/s", self.auto_speed_var),
             ("k_lat", self.k_lat_var),
             ("k_heading", self.k_heading_var),
+            ("Center target m", self.center_y_target_var),
             ("Forward max m", self.forward_max_var),
             ("Max wz deg/s", self.max_wz_deg_var),
+            ("Max heading deg/s", self.max_heading_wz_deg_var),
+            ("Heading conflict m", self.heading_conflict_error_y_var),
+            ("Heading conflict scale", self.heading_conflict_scale_var),
             ("Sensor yaw deg", self.sensor_yaw_deg_var),
         ]
         for idx, (label, var) in enumerate(items):
@@ -422,14 +463,27 @@ class PlantLidarGUI:
             self.can_state_var.set("Already connected")
             return
         try:
+            channel = self.channel_var.get().strip()
+            bitrate = int(self.bitrate_var.get().strip())
+            ok, logs = ensure_can_interface_up(channel, bitrate)
+            for line in logs:
+                self._log(line)
+            if not ok:
+                raise RuntimeError(f"failed to prepare {channel}")
             self.sender = VehicleSender(
                 interface=self.interface_var.get().strip(),
-                channel=self.channel_var.get().strip(),
-                bitrate=int(self.bitrate_var.get().strip()),
+                channel=channel,
+                bitrate=bitrate,
                 gear=self.gear_var.get().strip(),
                 period_s=0.05,
             )
             self.sender.start()
+            time.sleep(0.1)
+            feedback = self.sender.feedback()
+            if feedback:
+                self._log(f"Vehicle feedback is streaming on {channel}.")
+            else:
+                self._log(f"No CAN feedback was received on {channel} yet.")
             self.can_state_var.set("Connected")
             self._log("CAN connected.")
         except Exception as exc:
@@ -471,23 +525,25 @@ class PlantLidarGUI:
                 f"--row-width {float(self.row_width_var.get().strip())} "
                 f"--speed {float(self.auto_speed_var.get().strip())} "
                 f"--k-lat {float(self.k_lat_var.get().strip())} "
-                f"--k-d 0.0 "
                 f"--k-heading {float(self.k_heading_var.get().strip())} "
-                f"--center-y-target 0.0 "
-                f"--lookahead-x 0.6 "
+                f"--center-y-target {float(self.center_y_target_var.get().strip())} "
+                f"--lookahead-x 0.75 "
                 f"--forward-max {float(self.forward_max_var.get().strip())} "
                 f"--sensor-yaw-deg {float(self.sensor_yaw_deg_var.get().strip())} "
                 f"--max-wz-deg {min(abs(float(self.max_wz_deg_var.get().strip())), 5.0)} "
-                f"--min-wz-deg 0.3 "
+                f"--max-heading-wz-deg {max(0.0, float(self.max_heading_wz_deg_var.get().strip()))} "
+                f"--heading-conflict-error-y {max(0.0, float(self.heading_conflict_error_y_var.get().strip()))} "
+                f"--heading-conflict-scale {float(self.heading_conflict_scale_var.get().strip())} "
                 f"--vehicle-width 0.40 "
-                f"--min-points 8 "
+                f"--min-points 12 "
                 f"--min-bins 2 "
                 f"--min-line-bins 4 "
                 f"--min-side-points-per-bin 2 "
                 f"--min-speed 0.04 "
-                f"--control-deadband-y 0.004 "
                 f"--slow-error-y 0.04 "
                 f"--stop-error-y 0.065 "
+                f"--one-side-stop-error-y 0.18 "
+                f"--one-side-safety-stop-band 0.18 "
                 f"--slow-heading-rad 0.18 "
                 f"--safety-margin 0.04 "
                 f"--history-window-s 0.4 "
@@ -496,12 +552,8 @@ class PlantLidarGUI:
                 f"--center-y-max-jump 0.08 "
                 f"--center-y-reject-abs 0.16 "
                 f"--center-jump-reject 0.16 "
-                f"--one-side-speed-scale 0.55 "
-                f"--one-side-wz-scale 0.35 "
-                f"--one-side-lat-scale 0.75 "
-                f"--one-side-heading-scale 0.25 "
-                f"--one-side-stop-error-y 0.12 "
-                f"--one-side-safety-stop-band 0.12 "
+                f"--left-percentile 20.0 "
+                f"--right-percentile 80.0 "
                 f"--lost-hold-s 0.15 "
                 f"--lost-hold-speed-scale 0.35 "
                 f"--lost-hold-wz-scale 0.0"
@@ -866,7 +918,12 @@ class PlantLidarGUI:
         self._draw_points(debug.points, width, height, "#60a5fa", 2)
         self._draw_points(debug.left_points, width, height, "#22c55e", 4)
         self._draw_points(debug.right_points, width, height, "#f97316", 4)
+        self._draw_points(debug.virtual_left_points, width, height, "#94a3b8", 3)
+        self._draw_points(debug.virtual_right_points, width, height, "#94a3b8", 3)
         self._draw_points(debug.center_points, width, height, "#f43f5e", 4)
+        self._draw_virtual_polyline(debug.virtual_left_points, width, height, "#94a3b8", 2)
+        self._draw_virtual_polyline(debug.virtual_right_points, width, height, "#94a3b8", 2)
+        self._draw_virtual_polyline(debug.virtual_center_points, width, height, "#cbd5e1", 2)
         self._draw_target_point(estimate, width, height)
         self._draw_vehicle(width, height)
         self.row_state_var.set(
@@ -915,6 +972,7 @@ class PlantLidarGUI:
             ("left inner", "#22c55e"),
             ("right inner", "#f97316"),
             ("center candidate", "#f43f5e"),
+            ("virtual edge", "#94a3b8"),
         ]
         x = width - 130
         y = 14
@@ -952,6 +1010,22 @@ class PlantLidarGUI:
             x, y = self._project(float(point[0]), float(point[1]), width, height)
             coords.extend([x, y])
         self.plot_canvas.create_line(*coords, fill=color, width=line_width)
+
+    def _draw_virtual_polyline(self, points, width: int, height: int, color: str, line_width: int) -> None:
+        if points is None or len(points) < 2:
+            return
+        for idx in range(len(points) - 1):
+            p0 = self._project(float(points[idx][0]), float(points[idx][1]), width, height)
+            p1 = self._project(float(points[idx + 1][0]), float(points[idx + 1][1]), width, height)
+            self.plot_canvas.create_line(
+                p0[0],
+                p0[1],
+                p1[0],
+                p1[1],
+                fill=color,
+                width=line_width,
+                dash=(6, 4),
+            )
 
     def _draw_target_point(self, estimate: RowEstimate, width: int, height: int) -> None:
         if not estimate.found:
@@ -995,11 +1069,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scan-topic", default="/scan")
     parser.add_argument("--status-topic", default="/plant_row/status")
     parser.add_argument("--row-width", type=float, default=0.60)
-    parser.add_argument("--auto-speed", type=float, default=0.04)
-    parser.add_argument("--k-lat", type=float, default=2.00)
-    parser.add_argument("--k-heading", type=float, default=0.00)
-    parser.add_argument("--forward-max", type=float, default=1.20)
-    parser.add_argument("--max-wz-deg", type=float, default=5.0)
+    parser.add_argument("--auto-speed", type=float, default=0.12)
+    parser.add_argument("--k-lat", type=float, default=1.50)
+    parser.add_argument("--k-heading", type=float, default=0.25)
+    parser.add_argument("--center-y-target", type=float, default=0.02)
+    parser.add_argument("--forward-max", type=float, default=1.60)
+    parser.add_argument("--max-wz-deg", type=float, default=1.8)
+    parser.add_argument("--max-heading-wz-deg", type=float, default=0.5)
+    parser.add_argument("--heading-conflict-error-y", type=float, default=0.012)
+    parser.add_argument("--heading-conflict-scale", type=float, default=0.0)
     parser.add_argument("--sensor-yaw-deg", type=float, default=180.0)
     parser.add_argument("--auto-reverse", action="store_true")
     return parser.parse_args()

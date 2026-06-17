@@ -50,6 +50,7 @@ class RowEstimate:
     mode: str = "lost"
     reject_reason: str = ""
     center_points: np.ndarray | None = None
+    effective_mode: str = ""
 
 
 @dataclass
@@ -60,6 +61,9 @@ class RowDebugData:
     left_points: np.ndarray
     right_points: np.ndarray
     center_points: np.ndarray
+    virtual_left_points: np.ndarray
+    virtual_right_points: np.ndarray
+    virtual_center_points: np.ndarray
 
 
 def _exclude_robot_frame(points: np.ndarray) -> np.ndarray:
@@ -153,6 +157,9 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         left_points=np.empty((0, 2), dtype=np.float64),
         right_points=np.empty((0, 2), dtype=np.float64),
         center_points=np.empty((0, 2), dtype=np.float64),
+        virtual_left_points=np.empty((0, 2), dtype=np.float64),
+        virtual_right_points=np.empty((0, 2), dtype=np.float64),
+        virtual_center_points=np.empty((0, 2), dtype=np.float64),
     )
     if len(points) < int(cfg.min_points):
         return RowEstimate(found=False, mode="too_few_points", reject_reason="too_few_points"), empty
@@ -222,6 +229,9 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
             left_points=left_points,
             right_points=right_points,
             center_points=np.empty((0, 2), dtype=np.float64),
+            virtual_left_points=np.empty((0, 2), dtype=np.float64),
+            virtual_right_points=np.empty((0, 2), dtype=np.float64),
+            virtual_center_points=np.empty((0, 2), dtype=np.float64),
         )
         return (
             RowEstimate(
@@ -249,6 +259,9 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
             left_points=left_points,
             right_points=right_points,
             center_points=candidates[:, :2],
+            virtual_left_points=np.empty((0, 2), dtype=np.float64),
+            virtual_right_points=np.empty((0, 2), dtype=np.float64),
+            virtual_center_points=np.empty((0, 2), dtype=np.float64),
         )
         return (
             RowEstimate(
@@ -272,10 +285,34 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         mode = "left_only"
     elif right_bins >= int(cfg.min_bins):
         mode = "right_only"
+    effective_mode = mode
 
     heading_rad = 0.0
     if len(candidates) >= int(cfg.min_line_bins):
         heading_rad = _fit_heading(candidates[:, :2])
+
+    virtual_left_points = np.empty((0, 2), dtype=np.float64)
+    virtual_right_points = np.empty((0, 2), dtype=np.float64)
+    virtual_center_points = np.empty((0, 2), dtype=np.float64)
+    if mode == "left_only" and len(left_points) > 0:
+        virtual_right_points = left_points.copy()
+        virtual_right_points[:, 1] -= row_width
+        virtual_center_points = np.column_stack((left_points[:, 0], left_points[:, 1] - 0.5 * row_width))
+    elif mode == "right_only" and len(right_points) > 0:
+        virtual_left_points = right_points.copy()
+        virtual_left_points[:, 1] += row_width
+        virtual_center_points = np.column_stack((right_points[:, 0], right_points[:, 1] + 0.5 * row_width))
+    elif mode == "single_side":
+        if len(left_points) > 0 and len(right_points) == 0:
+            effective_mode = "left_only"
+            virtual_right_points = left_points.copy()
+            virtual_right_points[:, 1] -= row_width
+            virtual_center_points = np.column_stack((left_points[:, 0], left_points[:, 1] - 0.5 * row_width))
+        elif len(right_points) > 0 and len(left_points) == 0:
+            effective_mode = "right_only"
+            virtual_left_points = right_points.copy()
+            virtual_left_points[:, 1] += row_width
+            virtual_center_points = np.column_stack((right_points[:, 0], right_points[:, 1] + 0.5 * row_width))
 
     estimate = RowEstimate(
         found=True,
@@ -289,6 +326,7 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         mode=mode,
         reject_reason="",
         center_points=candidates[:, :2],
+        effective_mode=effective_mode,
     )
     debug = RowDebugData(
         raw_points=raw_points,
@@ -297,5 +335,8 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         left_points=left_points,
         right_points=right_points,
         center_points=candidates[:, :2],
+        virtual_left_points=virtual_left_points,
+        virtual_right_points=virtual_right_points,
+        virtual_center_points=virtual_center_points,
     )
     return estimate, debug
