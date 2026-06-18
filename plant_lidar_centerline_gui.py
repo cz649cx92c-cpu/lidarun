@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import math
 import os
 import signal
 import subprocess
@@ -13,12 +12,14 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
 ROOT = Path(__file__).resolve().parent
 CONTROL_ROOT = ROOT.parent / "control"
 ROS_SETUP = Path("/opt/ros/humble/setup.bash")
 WORKSPACE_SETUP = ROOT.parent / "install" / "setup.bash"
+FOLLOWER_PATH = ROOT / "plant_lidar_centerline_follower.py"
+CALIBRATION_PATH = ROOT / "config" / "lidar_calibration.json"
 
 
 def _merge_ros_env() -> None:
@@ -50,7 +51,7 @@ _merge_ros_env()
 if str(CONTROL_ROOT) not in sys.path:
     sys.path.insert(0, str(CONTROL_ROOT))
 
-from fw_mini_controller import BodyCommand, FWMiniController  # noqa: E402
+from fw_mini_controller import FWMiniController  # noqa: E402
 from row_geometry import RowDebugData, RowEstimate, RowFollowerConfig, estimate_row  # noqa: E402
 
 import rclpy  # noqa: E402
@@ -59,11 +60,8 @@ from rclpy.node import Node  # noqa: E402
 from sensor_msgs.msg import LaserScan  # noqa: E402
 
 
-FOLLOWER_PATH = ROOT / "plant_lidar_centerline_follower.py"
-ROS_SETUP = Path("/opt/ros/humble/setup.bash")
-WORKSPACE_SETUP = ROOT.parent / "install" / "setup.bash"
 DISPLAY_RANGE_FRONT_M = 3.0
-DISPLAY_RANGE_BACK_M = 0.2
+DISPLAY_RANGE_BACK_M = 1.1
 DISPLAY_RANGE_SIDE_M = 3.0
 
 
@@ -95,69 +93,6 @@ def ensure_can_interface_up(channel: str, bitrate: int) -> tuple[bool, list[str]
     return True, logs
 
 
-class VehicleSender:
-    def __init__(self, interface: str, channel: str, bitrate: int, gear: str, period_s: float) -> None:
-        self.controller = FWMiniController(interface, channel, bitrate)
-        self.gear = gear
-        self.period_s = period_s
-        self._lock = threading.Lock()
-        self._target = BodyCommand(gear=gear, vx=0.0, vy=0.0, wz=0.0)
-        self._running = False
-        self._enabled = True
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
-
-    def _loop(self) -> None:
-        while self._running:
-            if not self._enabled:
-                time.sleep(self.period_s)
-                continue
-            with self._lock:
-                cmd = BodyCommand(
-                    gear=self._target.gear,
-                    vx=self._target.vx,
-                    vy=self._target.vy,
-                    wz=self._target.wz,
-                )
-            self.controller.send_body(cmd)
-            time.sleep(self.period_s)
-
-    def set_motion(self, vx: float, wz: float) -> None:
-        with self._lock:
-            self._target = BodyCommand(gear=self.gear, vx=float(vx), vy=0.0, wz=float(wz))
-
-    def stop_motion(self) -> None:
-        self.set_motion(0.0, 0.0)
-
-    def suspend_output(self) -> None:
-        self.stop_motion()
-        self._enabled = False
-
-    def resume_output(self) -> None:
-        self._enabled = True
-
-    def feedback(self) -> dict:
-        data = {}
-        for item in self.controller.poll():
-            data[item.get("name", "")] = item.get("data", {})
-        return data
-
-    def close(self) -> None:
-        self._running = False
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-        for _ in range(3):
-            self.controller.send_body(BodyCommand(gear=self.gear, vx=0.0, vy=0.0, wz=0.0))
-            time.sleep(0.05)
-        self.controller.close()
-
-
 class ScanProbe(Node):
     def __init__(self, topic: str) -> None:
         super().__init__("plant_lidar_gui_probe")
@@ -179,20 +114,28 @@ class ScanProbe(Node):
 class PlantLidarGUI:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self._load_calibration()
         self.root = tk.Tk()
-        self.root.title("Plant Lidar Centerline GUI")
-        self.root.geometry("1100x760")
-        self.root.minsize(980, 700)
+        self.root.title("Plant Lidar Centerline")
+        self.root.geometry("980x680")
+        self.root.minsize(820, 560)
 
-        self.sender: VehicleSender | None = None
         self.auto_process: subprocess.Popen | None = None
         self.auto_log_lock = threading.Lock()
         self.auto_log_lines: list[str] = []
-        self.status_after_id: str | None = None
         self.lidar_process: subprocess.Popen | None = None
         self.lidar_log_lock = threading.Lock()
         self.lidar_log_lines: list[str] = []
-        self.latest_row_payload: dict | None = None
+        self.scan_probe: ScanProbe | None = None
+        self.scan_executor: SingleThreadedExecutor | None = None
+        self.scan_thread: threading.Thread | None = None
+        self.scan_topic_active = ""
+        self.can_controller: FWMiniController | None = None
+        self.status_after_id: str | None = None
+
+        self.latest_status_payload: dict[str, object] = {}
+        self.latest_debug_payload: dict[str, object] = {}
+        self.latest_estimate = RowEstimate(found=False)
         self.latest_debug = RowDebugData(
             raw_points=[],
             web_points=[],
@@ -203,42 +146,30 @@ class PlantLidarGUI:
             virtual_left_points=[],
             virtual_right_points=[],
             virtual_center_points=[],
+            left_line=None,
+            right_line=None,
+            center_line=None,
         )
-        self.latest_estimate = RowEstimate(found=False)
         self.last_good_row_width = float(args.row_width)
-        self.scan_probe: ScanProbe | None = None
-        self.scan_executor: SingleThreadedExecutor | None = None
-        self.scan_thread: threading.Thread | None = None
-        self.scan_topic_active = ""
 
-        self.interface_var = tk.StringVar(value=args.interface)
-        self.channel_var = tk.StringVar(value=args.channel)
-        self.bitrate_var = tk.StringVar(value=str(args.bitrate))
-        self.gear_var = tk.StringVar(value=args.gear)
-        self.manual_vx_var = tk.StringVar(value=f"{args.manual_speed:.2f}")
-        self.manual_wz_var = tk.StringVar(value=f"{args.manual_wz:.2f}")
-
-        self.scan_topic_var = tk.StringVar(value=args.scan_topic)
-        self.status_topic_var = tk.StringVar(value=args.status_topic)
-        self.row_width_var = tk.StringVar(value=f"{args.row_width:.2f}")
-        self.auto_speed_var = tk.StringVar(value=f"{args.auto_speed:.2f}")
-        self.k_lat_var = tk.StringVar(value=f"{args.k_lat:.2f}")
-        self.k_heading_var = tk.StringVar(value=f"{args.k_heading:.2f}")
-        self.center_y_target_var = tk.StringVar(value=f"{args.center_y_target:.2f}")
-        self.forward_max_var = tk.StringVar(value=f"{args.forward_max:.2f}")
-        self.max_wz_deg_var = tk.StringVar(value=f"{args.max_wz_deg:.2f}")
-        self.max_heading_wz_deg_var = tk.StringVar(value=f"{args.max_heading_wz_deg:.2f}")
-        self.heading_conflict_error_y_var = tk.StringVar(value=f"{args.heading_conflict_error_y:.3f}")
-        self.heading_conflict_scale_var = tk.StringVar(value=f"{args.heading_conflict_scale:.2f}")
-        self.sensor_yaw_deg_var = tk.StringVar(value=f"{args.sensor_yaw_deg:.1f}")
-        self.auto_reverse_var = tk.BooleanVar(value=bool(args.auto_reverse))
-
-        self.can_state_var = tk.StringVar(value="Disconnected")
-        self.control_state_var = tk.StringVar(value="Manual idle")
+        self.speed_var = tk.StringVar(value=f"{args.auto_speed:.2f}")
+        self.yaw_corr_var = tk.StringVar(value=f"{args.lidar_yaw_correction_deg:.2f}")
+        self.x_offset_var = tk.StringVar(value=f"{args.lidar_x_offset_m:.3f}")
+        self.y_offset_var = tk.StringVar(value=f"{args.lidar_y_offset_m:.3f}")
+        self.can_state_var = tk.StringVar(value="CAN disconnected")
         self.lidar_state_var = tk.StringVar(value="Lidar stopped")
-        self.auto_state_var = tk.StringVar(value="Auto stopped")
-        self.row_state_var = tk.StringVar(value="No row status yet")
-        self.feedback_var = tk.StringVar(value="No chassis feedback yet")
+        self.auto_state_var = tk.StringVar(value="stopped")
+        self.mode_state_var = tk.StringVar(value="mode: -")
+        self.side_lock_state_var = tk.StringVar(value="side_lock: -")
+        self.error_source_state_var = tk.StringVar(value="error_source: -")
+        self.error_state_var = tk.StringVar(value="error_y: -")
+        self.direct_error_state_var = tk.StringVar(value="center_y_direct_error: -")
+        self.reverse_error_state_var = tk.StringVar(value="reverse_line_error_y: -")
+        self.heading_state_var = tk.StringVar(value="heading_deg: -")
+        self.cmd_state_var = tk.StringVar(value="cmd_vx: -   cmd_wz: -")
+        self.fb_state_var = tk.StringVar(value="fb_vx: -   fb_wz: -")
+        self.calib_state_var = tk.StringVar(value=self._calibration_status_text())
+        self.warning_state_var = tk.StringVar(value="warning: -")
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -252,387 +183,75 @@ class PlantLidarGUI:
         except Exception:
             pass
 
-        container = ttk.Frame(self.root, padding=14)
-        container.pack(fill=tk.BOTH, expand=True)
-        container.columnconfigure(0, weight=1)
-        container.columnconfigure(1, weight=1)
-        container.rowconfigure(2, weight=1)
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill=tk.BOTH, expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(1, weight=1)
 
-        title = ttk.Frame(container)
-        title.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        ttk.Label(title, text="Plant Lidar Centerline Control", font=("TkDefaultFont", 16, "bold")).pack(anchor="w")
-        ttk.Label(
-            title,
-            text="Manual driving, chassis feedback, and one-click lidar row-centerline following.",
-        ).pack(anchor="w", pady=(4, 0))
+        top = ttk.Frame(outer)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        top.columnconfigure(1, weight=0)
+        ttk.Label(top, text="Speed:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.speed_var, width=10).grid(row=0, column=1, sticky="w", padx=(6, 12))
+        ttk.Button(top, text="Auto Forward", command=self.start_auto_forward).grid(row=0, column=2, padx=4)
+        ttk.Button(top, text="Auto Reverse", command=self.start_auto_reverse).grid(row=0, column=3, padx=4)
+        ttk.Button(top, text="Stop", command=self.stop_auto_follow).grid(row=0, column=4, padx=4)
+        ttk.Label(top, text="Yaw corr deg:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.yaw_corr_var, width=10).grid(row=1, column=1, sticky="w", padx=(6, 12), pady=(8, 0))
+        ttk.Label(top, text="X offset m:").grid(row=1, column=2, sticky="e", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.x_offset_var, width=10).grid(row=1, column=3, sticky="w", pady=(8, 0))
+        ttk.Label(top, text="Y offset m:").grid(row=1, column=4, sticky="e", pady=(8, 0))
+        ttk.Entry(top, textvariable=self.y_offset_var, width=10).grid(row=1, column=5, sticky="w", pady=(8, 0), padx=(6, 12))
+        ttk.Button(top, text="Apply Calib", command=self.apply_calibration).grid(row=1, column=6, padx=4, pady=(8, 0))
+        ttk.Button(top, text="Save Calib", command=self.save_calibration).grid(row=1, column=7, padx=4, pady=(8, 0))
 
-        left = ttk.Frame(container)
-        right = ttk.Frame(container)
-        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
-        right.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
-        left.columnconfigure(0, weight=1)
-        right.columnconfigure(0, weight=1)
+        center = ttk.Panedwindow(outer, orient=tk.HORIZONTAL)
+        center.grid(row=1, column=0, sticky="nsew")
 
-        self._build_can_panel(left)
-        self._build_lidar_panel(left)
-        self._build_manual_panel(left)
-        self._build_auto_panel(right)
-        self._build_plot_panel(right)
-        self._build_status_panel(container)
+        plot_frame = ttk.Frame(center)
+        plot_frame.columnconfigure(0, weight=1)
+        plot_frame.rowconfigure(0, weight=1)
+        self.plot_canvas = tk.Canvas(plot_frame, background="#101418", highlightthickness=0)
+        self.plot_canvas.grid(row=0, column=0, sticky="nsew")
+        center.add(plot_frame, weight=4)
 
-    def _build_can_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="CAN / Chassis")
-        frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        for col in range(4):
-            frame.columnconfigure(col, weight=1)
+        status_frame = ttk.LabelFrame(center, text="Status", padding=8)
+        status_frame.columnconfigure(0, weight=1)
+        for idx, var in enumerate(
+            [
+                self.can_state_var,
+                self.lidar_state_var,
+                self.auto_state_var,
+                self.mode_state_var,
+                self.side_lock_state_var,
+                self.error_source_state_var,
+                self.error_state_var,
+                self.direct_error_state_var,
+                self.reverse_error_state_var,
+                self.heading_state_var,
+                self.cmd_state_var,
+                self.fb_state_var,
+                self.calib_state_var,
+                self.warning_state_var,
+            ]
+        ):
+            ttk.Label(status_frame, textvariable=var, anchor="w").grid(row=idx, column=0, sticky="ew", pady=2)
+        center.add(status_frame, weight=1)
 
-        ttk.Label(frame, text="Interface").grid(row=0, column=0, sticky="w", padx=8, pady=6)
-        ttk.Entry(frame, textvariable=self.interface_var).grid(row=0, column=1, sticky="ew", padx=8, pady=6)
-        ttk.Label(frame, text="Channel").grid(row=0, column=2, sticky="w", padx=8, pady=6)
-        ttk.Entry(frame, textvariable=self.channel_var).grid(row=0, column=3, sticky="ew", padx=8, pady=6)
-
-        ttk.Label(frame, text="Bitrate").grid(row=1, column=0, sticky="w", padx=8, pady=6)
-        ttk.Entry(frame, textvariable=self.bitrate_var).grid(row=1, column=1, sticky="ew", padx=8, pady=6)
-        ttk.Label(frame, text="Gear").grid(row=1, column=2, sticky="w", padx=8, pady=6)
-        ttk.Combobox(frame, textvariable=self.gear_var, values=["4t4d", "6", "crab", "8", "neutral"], state="readonly").grid(
-            row=1, column=3, sticky="ew", padx=8, pady=6
-        )
-
-        ttk.Button(frame, text="Connect", command=self.connect_can).grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
-        ttk.Button(frame, text="Disconnect", command=self.disconnect_can).grid(row=2, column=2, columnspan=2, sticky="ew", padx=8, pady=8)
-        ttk.Label(frame, textvariable=self.can_state_var).grid(row=3, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 8))
-
-    def _build_manual_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Manual Drive")
-        frame.grid(row=2, column=0, sticky="ew")
-        for col in range(3):
-            frame.columnconfigure(col, weight=1)
-
-        ttk.Label(frame, text="Manual speed m/s").grid(row=0, column=0, sticky="w", padx=8, pady=6)
-        ttk.Entry(frame, textvariable=self.manual_vx_var).grid(row=0, column=1, sticky="ew", padx=8, pady=6)
-        ttk.Label(frame, text="Manual wz rad/s").grid(row=0, column=2, sticky="w", padx=8, pady=6)
-        ttk.Entry(frame, textvariable=self.manual_wz_var).grid(row=1, column=2, sticky="ew", padx=8, pady=6)
-        ttk.Label(frame, textvariable=self.control_state_var).grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=6)
-
-        pad = ttk.Frame(frame)
-        pad.grid(row=2, column=0, columnspan=3, sticky="nsew", padx=8, pady=8)
-        for col in range(3):
-            pad.columnconfigure(col, weight=1)
-
-        btn_forward = ttk.Button(pad, text="Forward")
-        btn_left = ttk.Button(pad, text="Left")
-        btn_stop = ttk.Button(pad, text="STOP")
-        btn_right = ttk.Button(pad, text="Right")
-        btn_back = ttk.Button(pad, text="Back")
-
-        btn_forward.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
-        btn_left.grid(row=1, column=0, sticky="ew", padx=6, pady=6)
-        btn_stop.grid(row=1, column=1, sticky="ew", padx=6, pady=6)
-        btn_right.grid(row=1, column=2, sticky="ew", padx=6, pady=6)
-        btn_back.grid(row=2, column=1, sticky="ew", padx=6, pady=6)
-
-        self._bind_hold(btn_forward, lambda: self._manual_command(+self._manual_speed(), 0.0), "Forward")
-        self._bind_hold(btn_back, lambda: self._manual_command(-self._manual_speed(), 0.0), "Back")
-        self._bind_hold(btn_left, lambda: self._manual_command(0.0, +self._manual_wz()), "Left")
-        self._bind_hold(btn_right, lambda: self._manual_command(0.0, -self._manual_wz()), "Right")
-        btn_stop.configure(command=self._manual_stop)
-
-        mix = ttk.Frame(frame)
-        mix.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 8))
-        mix.columnconfigure(0, weight=1)
-        mix.columnconfigure(1, weight=1)
-        ttk.Button(mix, text="Forward Left", command=lambda: self._manual_command(self._manual_speed(), self._manual_wz())).grid(
-            row=0, column=0, sticky="ew", padx=4, pady=4
-        )
-        ttk.Button(
-            mix,
-            text="Forward Right",
-            command=lambda: self._manual_command(self._manual_speed(), -self._manual_wz()),
-        ).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
-        ttk.Button(
-            mix,
-            text="Back Left",
-            command=lambda: self._manual_command(-self._manual_speed(), self._manual_wz()),
-        ).grid(row=1, column=0, sticky="ew", padx=4, pady=4)
-        ttk.Button(
-            mix,
-            text="Back Right",
-            command=lambda: self._manual_command(-self._manual_speed(), -self._manual_wz()),
-        ).grid(row=1, column=1, sticky="ew", padx=4, pady=4)
-
-    def _build_lidar_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Lidar Driver")
-        frame.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        frame.columnconfigure(0, weight=1)
-        frame.columnconfigure(1, weight=1)
-        ttk.Button(frame, text="Start Lidar", command=self.start_lidar).grid(row=0, column=0, sticky="ew", padx=8, pady=8)
-        ttk.Button(frame, text="Stop Lidar", command=self.stop_lidar).grid(row=0, column=1, sticky="ew", padx=8, pady=8)
-        ttk.Label(frame, textvariable=self.lidar_state_var).grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 8))
-
-    def _build_auto_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Lidar Auto Follow")
-        frame.grid(row=0, column=0, sticky="ew")
-        for col in range(2):
-            frame.columnconfigure(col, weight=1)
-
-        items = [
-            ("Scan topic", self.scan_topic_var),
-            ("Status topic", self.status_topic_var),
-            ("Row width m", self.row_width_var),
-            ("Auto speed m/s", self.auto_speed_var),
-            ("k_lat", self.k_lat_var),
-            ("k_heading", self.k_heading_var),
-            ("Center target m", self.center_y_target_var),
-            ("Forward max m", self.forward_max_var),
-            ("Max wz deg/s", self.max_wz_deg_var),
-            ("Max heading deg/s", self.max_heading_wz_deg_var),
-            ("Heading conflict m", self.heading_conflict_error_y_var),
-            ("Heading conflict scale", self.heading_conflict_scale_var),
-            ("Sensor yaw deg", self.sensor_yaw_deg_var),
-        ]
-        for idx, (label, var) in enumerate(items):
-            row = idx // 2
-            col = (idx % 2) * 2
-            ttk.Label(frame, text=label).grid(row=row, column=col, sticky="w", padx=8, pady=6)
-            ttk.Entry(frame, textvariable=var).grid(row=row, column=col + 1, sticky="ew", padx=8, pady=6)
-
-        button_row = len(items) // 2 + len(items) % 2
-        ttk.Checkbutton(frame, text="Reverse Auto", variable=self.auto_reverse_var).grid(
-            row=button_row, column=0, columnspan=4, sticky="w", padx=8, pady=(6, 2)
-        )
-        button_row += 1
-        ttk.Button(frame, text="Start Auto", command=self.start_auto_follow).grid(
-            row=button_row, column=0, columnspan=2, sticky="ew", padx=8, pady=10
-        )
-        ttk.Button(frame, text="Stop Auto", command=self.stop_auto_follow).grid(
-            row=button_row, column=2, columnspan=2, sticky="ew", padx=8, pady=10
-        )
-        ttk.Label(frame, textvariable=self.auto_state_var).grid(row=button_row + 1, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 8))
-
-    def _build_plot_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Lidar Top View")
-        frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
-        parent.rowconfigure(1, weight=1)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        self.plot_canvas = tk.Canvas(frame, width=500, height=360, background="#101418", highlightthickness=0)
-        self.plot_canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
-
-    def _build_status_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Status / Logs")
-        frame.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(3, weight=1)
-
-        ttk.Label(frame, textvariable=self.feedback_var).grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
-        ttk.Label(frame, textvariable=self.row_state_var).grid(row=1, column=0, sticky="w", padx=8, pady=4)
-
-        self.log_text = tk.Text(frame, height=18, wrap="word")
-        self.log_text.grid(row=3, column=0, sticky="nsew", padx=8, pady=8)
+        log_frame = ttk.LabelFrame(outer, text="Log", padding=6)
+        log_frame.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(1, weight=1)
+        ttk.Button(log_frame, text="Copy All", command=self._copy_all_logs).grid(row=0, column=0, sticky="e", pady=(0, 6))
+        self.log_text = tk.Text(log_frame, height=5, wrap="word")
+        self.log_text.grid(row=1, column=0, sticky="nsew")
         self.log_text.insert("end", "GUI ready.\n")
         self.log_text.configure(state="disabled")
 
-    def _bind_hold(self, button: ttk.Button, on_press, label: str) -> None:
-        button.bind("<ButtonPress-1>", lambda _event: on_press())
-        button.bind("<ButtonRelease-1>", lambda _event: self._manual_stop())
-        button.bind("<Leave>", lambda _event: self._manual_stop())
-        button.bind("<ButtonPress-3>", lambda _event: self._manual_stop())
-        button.configure(command=lambda: self._log(f"Hold button for continuous move: {label}"))
-
-    def _manual_speed(self) -> float:
-        return abs(float(self.manual_vx_var.get().strip()))
-
-    def _manual_wz(self) -> float:
-        return abs(float(self.manual_wz_var.get().strip()))
-
-    def _manual_command(self, vx: float, wz: float) -> None:
-        if self.sender is None:
-            messagebox.showwarning("CAN", "Please connect CAN first.")
-            return
-        self.stop_auto_follow()
-        self.sender.set_motion(vx, wz)
-        self.control_state_var.set(f"Manual command vx={vx:+.2f} wz={wz:+.2f}")
-
-    def _manual_stop(self) -> None:
-        if self.sender is not None:
-            self.sender.stop_motion()
-        self.control_state_var.set("Manual idle")
-
-    def connect_can(self, show_error: bool = True) -> None:
-        if self.sender is not None:
-            self.can_state_var.set("Already connected")
-            return
-        try:
-            channel = self.channel_var.get().strip()
-            bitrate = int(self.bitrate_var.get().strip())
-            ok, logs = ensure_can_interface_up(channel, bitrate)
-            for line in logs:
-                self._log(line)
-            if not ok:
-                raise RuntimeError(f"failed to prepare {channel}")
-            self.sender = VehicleSender(
-                interface=self.interface_var.get().strip(),
-                channel=channel,
-                bitrate=bitrate,
-                gear=self.gear_var.get().strip(),
-                period_s=0.05,
-            )
-            self.sender.start()
-            time.sleep(0.1)
-            feedback = self.sender.feedback()
-            if feedback:
-                self._log(f"Vehicle feedback is streaming on {channel}.")
-            else:
-                self._log(f"No CAN feedback was received on {channel} yet.")
-            self.can_state_var.set("Connected")
-            self._log("CAN connected.")
-        except Exception as exc:
-            self.sender = None
-            self.can_state_var.set(f"Connect failed: {exc}")
-            if show_error:
-                messagebox.showerror("CAN connect failed", str(exc))
-
     def _auto_initialize(self) -> None:
-        try:
-            self.connect_can(show_error=False)
-        except Exception:
-            pass
-
-    def disconnect_can(self) -> None:
-        self._manual_stop()
-        if self.sender is not None:
-            try:
-                self.sender.close()
-            except Exception:
-                pass
-        self.sender = None
-        self.can_state_var.set("Disconnected")
-        self._log("CAN disconnected.")
-
-    def _auto_command(self) -> list[str]:
-        return [
-            "bash",
-            "-lc",
-            (
-                f"source {ROS_SETUP} && "
-                f"/usr/bin/python3 {FOLLOWER_PATH} "
-                f"--scan-topic {self.scan_topic_var.get().strip()} "
-                f"--status-topic {self.status_topic_var.get().strip()} "
-                f"--interface {self.interface_var.get().strip()} "
-                f"--channel {self.channel_var.get().strip()} "
-                f"--bitrate {int(self.bitrate_var.get().strip())} "
-                f"--gear {self.gear_var.get().strip()} "
-                f"--row-width {float(self.row_width_var.get().strip())} "
-                f"--speed {float(self.auto_speed_var.get().strip())} "
-                f"--k-lat {float(self.k_lat_var.get().strip())} "
-                f"--k-heading {float(self.k_heading_var.get().strip())} "
-                f"--center-y-target {float(self.center_y_target_var.get().strip())} "
-                f"--lookahead-x 0.75 "
-                f"--forward-max {float(self.forward_max_var.get().strip())} "
-                f"--sensor-yaw-deg {float(self.sensor_yaw_deg_var.get().strip())} "
-                f"--max-wz-deg {min(abs(float(self.max_wz_deg_var.get().strip())), 5.0)} "
-                f"--max-heading-wz-deg {max(0.0, float(self.max_heading_wz_deg_var.get().strip()))} "
-                f"--heading-conflict-error-y {max(0.0, float(self.heading_conflict_error_y_var.get().strip()))} "
-                f"--heading-conflict-scale {float(self.heading_conflict_scale_var.get().strip())} "
-                f"--vehicle-width 0.40 "
-                f"--min-points 12 "
-                f"--min-bins 2 "
-                f"--min-line-bins 4 "
-                f"--min-side-points-per-bin 2 "
-                f"--min-speed 0.04 "
-                f"--slow-error-y 0.04 "
-                f"--stop-error-y 0.065 "
-                f"--one-side-stop-error-y 0.18 "
-                f"--one-side-safety-stop-band 0.18 "
-                f"--slow-heading-rad 0.18 "
-                f"--safety-margin 0.04 "
-                f"--history-window-s 0.4 "
-                f"--min-center-history 2 "
-                f"--center-y-alpha 0.75 "
-                f"--center-y-max-jump 0.08 "
-                f"--center-y-reject-abs 0.16 "
-                f"--center-jump-reject 0.16 "
-                f"--left-percentile 20.0 "
-                f"--right-percentile 80.0 "
-                f"--lost-hold-s 0.15 "
-                f"--lost-hold-speed-scale 0.35 "
-                f"--lost-hold-wz-scale 0.0"
-                f"{' --reverse' if self.auto_reverse_var.get() else ''}"
-            ),
-        ]
-
-    def start_auto_follow(self) -> None:
-        if self.auto_process is not None and self.auto_process.poll() is None:
-            self.auto_state_var.set("Auto already running")
-            return
+        self.connect_can()
         self.start_lidar()
-        self._manual_stop()
-        if self.sender is not None:
-            self.sender.suspend_output()
-            self._log("Manual CAN sender suspended while auto follow is running.")
-        try:
-            cmd = self._auto_command()
-        except Exception as exc:
-            if self.sender is not None:
-                self.sender.resume_output()
-            messagebox.showerror("Bad auto parameters", str(exc))
-            return
-        try:
-            self.auto_process = subprocess.Popen(
-                cmd,
-                cwd=str(ROOT.parent),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-        except Exception as exc:
-            self.auto_process = None
-            if self.sender is not None:
-                self.sender.resume_output()
-            self.auto_state_var.set(f"Auto start failed: {exc}")
-            messagebox.showerror("Auto start failed", str(exc))
-            return
-        self.auto_state_var.set("Auto running")
-        self._log("Auto follow started.")
-        threading.Thread(target=self._read_auto_output, daemon=True).start()
-
-    def _read_auto_output(self) -> None:
-        process = self.auto_process
-        if process is None or process.stdout is None:
-            return
-        for line in process.stdout:
-            text = line.rstrip()
-            if text:
-                print(f"[auto] {text}", flush=True)
-            with self.auto_log_lock:
-                self.auto_log_lines.append(text)
-                self.auto_log_lines = self.auto_log_lines[-200:]
-        code = process.wait()
-        self.auto_state_var.set(f"Auto stopped code={code}")
-        self._log(f"Auto follow exited with code {code}.")
-
-    def stop_auto_follow(self) -> None:
-        if self.auto_process is None:
-            if self.sender is not None:
-                self.sender.resume_output()
-            return
-        if self.auto_process.poll() is None:
-            try:
-                self.auto_process.terminate()
-                self.auto_process.wait(timeout=2.0)
-            except Exception:
-                    try:
-                        self.auto_process.kill()
-                    except Exception:
-                        pass
-        self.auto_process = None
-        if self.sender is not None:
-            self.sender.resume_output()
-            self.sender.stop_motion()
-            self._log("Manual CAN sender resumed after auto follow stopped.")
-        self.auto_state_var.set("Auto stopped")
-        self._log("Auto follow stopped.")
+        self._start_scan_probe()
 
     def _schedule_refresh(self) -> None:
         self._refresh_status()
@@ -641,94 +260,174 @@ class PlantLidarGUI:
     def _refresh_status(self) -> None:
         self._ensure_scan_probe_topic()
         self._refresh_lidar_state()
-        if self.sender is not None:
-            try:
-                feedback = self.sender.feedback()
-                ctrl = feedback.get("ctrl_fb", {})
-                io = feedback.get("io_fb", {})
-                self.feedback_var.set(
-                    "Chassis: "
-                    f"gear={ctrl.get('gear', '-')} "
-                    f"vx={float(ctrl.get('vx', 0.0)):+.2f} "
-                    f"wz={float(ctrl.get('wz', 0.0)):+.2f} "
-                    f"unlock={io.get('unlock_ok', False)} "
-                    f"estop={io.get('estop', False)}"
-                )
-            except Exception as exc:
-                self.feedback_var.set(f"Chassis feedback error: {exc}")
-
-        if self.auto_process is not None and self.auto_process.poll() is not None:
-            self.auto_state_var.set(f"Auto stopped code={self.auto_process.returncode}")
-            self.auto_process = None
-            if self.sender is not None:
-                self.sender.resume_output()
-                self.sender.stop_motion()
-                self._log("Manual CAN sender resumed after auto follower exited.")
-
+        self._poll_can_feedback()
         self._flush_auto_logs()
         self._flush_lidar_logs()
         self._refresh_scan_plot()
 
-    def _flush_auto_logs(self) -> None:
-        with self.auto_log_lock:
-            if not self.auto_log_lines:
-                return
-            lines = self.auto_log_lines[:]
-            self.auto_log_lines.clear()
-        for line in lines:
-            self._log(line)
-            self._update_row_status_from_line(line)
+        if self.auto_process is not None and self.auto_process.poll() is not None:
+            self.auto_state_var.set(f"Auto stopped code={self.auto_process.returncode}")
+            self.auto_process = None
+        if self.auto_state_var.get() == "stopped":
+            self.cmd_state_var.set("cmd_vx: 0.00   cmd_wz: 0.00")
 
-    def _update_row_status_from_line(self, line: str) -> None:
-        text = line.strip()
-        if not text:
+    def _load_calibration(self) -> None:
+        if not CALIBRATION_PATH.exists():
             return
-        if text.startswith("{") and text.endswith("}"):
-            try:
-                payload = json.loads(text)
-            except Exception:
+        try:
+            payload = json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        self.args.lidar_yaw_correction_deg = float(payload.get("lidar_yaw_correction_deg", 0.0))
+        self.args.lidar_x_offset_m = float(payload.get("lidar_x_offset_m", 0.0))
+        self.args.lidar_y_offset_m = float(payload.get("lidar_y_offset_m", 0.0))
+
+    def _calibration_status_text(self) -> str:
+        return (
+            f"yaw_corr_deg: {float(self.args.lidar_yaw_correction_deg):+.2f}   "
+            f"x_offset_m: {float(self.args.lidar_x_offset_m):+.3f}   "
+            f"y_offset_m: {float(self.args.lidar_y_offset_m):+.3f}"
+        )
+
+    def apply_calibration(self) -> None:
+        self.args.lidar_yaw_correction_deg = float(self.yaw_corr_var.get().strip())
+        self.args.lidar_x_offset_m = float(self.x_offset_var.get().strip())
+        self.args.lidar_y_offset_m = float(self.y_offset_var.get().strip())
+        self.calib_state_var.set(self._calibration_status_text())
+        self._log("Calibration applied.")
+
+    def save_calibration(self) -> None:
+        self.apply_calibration()
+        CALIBRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "lidar_yaw_correction_deg": float(self.args.lidar_yaw_correction_deg),
+            "lidar_x_offset_m": float(self.args.lidar_x_offset_m),
+            "lidar_y_offset_m": float(self.args.lidar_y_offset_m),
+        }
+        CALIBRATION_PATH.write_text(json.dumps(payload, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+        self._log(f"Calibration saved to {CALIBRATION_PATH}.")
+
+    def connect_can(self) -> None:
+        if self.can_controller is not None:
+            self.can_state_var.set("CAN connected")
+            return
+        try:
+            ok, logs = ensure_can_interface_up(self.args.channel, self.args.bitrate)
+            for line in logs:
+                self._log(line)
+            if not ok:
+                self.can_state_var.set("CAN disconnected")
                 return
-            self.row_state_var.set(
-                "Row: "
-                f"found={payload.get('found')} "
-                f"mode={payload.get('mode')} "
-                f"raw_center_y={payload.get('raw_center_y_m')} "
-                f"filtered_center_y={payload.get('filtered_center_y_m')} "
-                f"reject_reason={payload.get('reject_reason')}"
+            self.can_controller = FWMiniController(self.args.interface, self.args.channel, self.args.bitrate)
+            self.can_state_var.set("CAN connected")
+        except Exception as exc:
+            self.can_state_var.set(f"CAN error: {exc}")
+            self._log(f"CAN error: {exc}")
+
+    def _poll_can_feedback(self) -> None:
+        if self.can_controller is None:
+            return
+        try:
+            feedback = {}
+            for item in self.can_controller.poll():
+                feedback[item.get("name", "")] = item.get("data", {})
+            ctrl = feedback.get("ctrl_fb", {})
+            self.fb_state_var.set(
+                f"fb_vx: {float(ctrl.get('vx_mps', ctrl.get('vx', 0.0))):+.3f}   "
+                f"fb_wz: {float(ctrl.get('wz_dps', ctrl.get('wz', 0.0))):+.3f}"
             )
-            self.latest_row_payload = payload
+        except Exception as exc:
+            self.can_state_var.set(f"CAN error: {exc}")
 
-    def _log(self, text: str) -> None:
-        stamp = time.strftime("%H:%M:%S")
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", f"[{stamp}] {text}\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+    def _auto_command(self, reverse: bool) -> list[str]:
+        speed = abs(float(self.speed_var.get().strip()))
+        cmd = (
+            f"source {ROS_SETUP}"
+            + (f" && source {WORKSPACE_SETUP}" if WORKSPACE_SETUP.exists() else "")
+            + f" && /usr/bin/python3 {FOLLOWER_PATH}"
+            + f" --scan-topic {self.args.scan_topic}"
+            + f" --status-topic {self.args.status_topic}"
+            + f" --interface {self.args.interface}"
+            + f" --channel {self.args.channel}"
+            + f" --bitrate {int(self.args.bitrate)}"
+            + f" --gear {self.args.gear}"
+            + f" --speed {speed}"
+            + f" --row-width {float(self.args.row_width)}"
+            + f" --sensor-yaw-deg {float(self.args.sensor_yaw_deg)}"
+            + f" --lidar-yaw-correction-deg {float(self.args.lidar_yaw_correction_deg)}"
+            + f" --lidar-x-offset-m {float(self.args.lidar_x_offset_m)}"
+            + f" --lidar-y-offset-m {float(self.args.lidar_y_offset_m)}"
+            + f" --forward-lookahead-x 0.6"
+            + f" --reverse-lookahead-x -0.6"
+            + f" --reverse-max-wz-deg 1.2"
+            + f" --reverse-one-side-max-wz-deg 0.9"
+            + f" --k-reverse-lat 1.0"
+            + f" --k-reverse-heading 0.2"
+            + f" --reverse-wz-sign 1.0"
+            + (" --reverse" if reverse else "")
+        )
+        return ["bash", "-lc", cmd]
 
-    def _on_close(self) -> None:
-        if self.status_after_id is not None:
-            self.root.after_cancel(self.status_after_id)
-            self.status_after_id = None
-        self.stop_auto_follow()
-        self.stop_lidar()
-        self._stop_scan_probe()
-        self.disconnect_can()
-        self.root.destroy()
+    def start_auto_forward(self) -> None:
+        self._start_auto(reverse=False)
 
-    def run(self) -> int:
+    def start_auto_reverse(self) -> None:
+        self._start_auto(reverse=True)
+
+    def _start_auto(self, reverse: bool) -> None:
+        self.stop_auto_follow(log_stop=False)
         self.start_lidar()
-        self._start_scan_probe()
-        self.root.mainloop()
-        return 0
+        try:
+            self.auto_process = subprocess.Popen(
+                self._auto_command(reverse),
+                cwd=str(ROOT.parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except Exception as exc:
+            self.auto_state_var.set(f"Auto start failed: {exc}")
+            self._log(f"Auto start failed: {exc}")
+            return
+        self.auto_state_var.set("Auto reverse" if reverse else "Auto forward")
+        self._log("Auto reverse started." if reverse else "Auto forward started.")
+        threading.Thread(target=self._read_auto_output, daemon=True).start()
+
+    def stop_auto_follow(self, log_stop: bool = True) -> None:
+        if self.auto_process is not None and self.auto_process.poll() is None:
+            try:
+                self.auto_process.terminate()
+                self.auto_process.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.auto_process.kill()
+                except Exception:
+                    pass
+        self.auto_process = None
+        self.auto_state_var.set("stopped")
+        self.cmd_state_var.set("cmd_vx: 0.00   cmd_wz: 0.00")
+        if log_stop:
+            self._log("Auto stopped.")
+
+    def _read_auto_output(self) -> None:
+        process = self.auto_process
+        if process is None or process.stdout is None:
+            return
+        for line in process.stdout:
+            text = line.rstrip()
+            with self.auto_log_lock:
+                self.auto_log_lines.append(text)
+                self.auto_log_lines = self.auto_log_lines[-200:]
 
     def start_lidar(self) -> None:
         if self.lidar_process is not None and self.lidar_process.poll() is None:
-            self.lidar_state_var.set("Lidar already running")
+            self.lidar_state_var.set("Lidar running")
             return
         port_name = self._detect_lidar_port()
         if not port_name:
-            self.lidar_state_var.set("Lidar port not found")
-            self._log("Lidar port not found. Expected /dev/lidar, /dev/ttyACM*, or /dev/ttyUSB*.")
+            self.lidar_state_var.set("Lidar stopped: port not found")
+            self._log("Lidar port not found.")
             return
         setup_cmd = f"source {ROS_SETUP}"
         if WORKSPACE_SETUP.exists():
@@ -753,12 +452,11 @@ class PlantLidarGUI:
                 start_new_session=True,
             )
         except Exception as exc:
+            self.lidar_state_var.set(f"Lidar error: {exc}")
+            self._log(f"Lidar error: {exc}")
             self.lidar_process = None
-            self.lidar_state_var.set(f"Lidar start failed: {exc}")
-            self._log(f"Lidar start failed: {exc}")
             return
-        self.lidar_state_var.set(f"Lidar running on {port_name}")
-        self._log(f"Lidar driver started on {port_name}.")
+        self.lidar_state_var.set("Lidar running")
         threading.Thread(target=self._read_lidar_output, daemon=True).start()
 
     def stop_lidar(self) -> None:
@@ -778,13 +476,8 @@ class PlantLidarGUI:
                         process.kill()
                     except Exception:
                         pass
-                try:
-                    process.wait(timeout=1.0)
-                except Exception:
-                    pass
         self.lidar_process = None
         self.lidar_state_var.set("Lidar stopped")
-        self._log("Lidar driver stopped.")
 
     def _read_lidar_output(self) -> None:
         process = self.lidar_process
@@ -792,27 +485,53 @@ class PlantLidarGUI:
             return
         for line in process.stdout:
             text = line.rstrip()
-            if text:
-                print(f"[lidar] {text}", flush=True)
             with self.lidar_log_lock:
                 self.lidar_log_lines.append(text)
-                self.lidar_log_lines = self.lidar_log_lines[-200:]
+                self.lidar_log_lines = self.lidar_log_lines[-100:]
+
+    def _flush_auto_logs(self) -> None:
+        with self.auto_log_lock:
+            lines = self.auto_log_lines[:]
+            self.auto_log_lines.clear()
+        for line in lines:
+            self._log(line)
+            self._update_status_from_line(line)
 
     def _flush_lidar_logs(self) -> None:
         with self.lidar_log_lock:
-            if not self.lidar_log_lines:
-                return
             lines = self.lidar_log_lines[:]
             self.lidar_log_lines.clear()
         for line in lines:
-            self._log(f"[lidar] {line}")
+            if line:
+                self._log(f"[lidar] {line}")
 
-    def _refresh_lidar_state(self) -> None:
-        if self.lidar_process is None:
+    def _update_status_from_line(self, line: str) -> None:
+        text = line.strip()
+        if not text:
             return
-        if self.lidar_process.poll() is not None:
-            self.lidar_state_var.set(f"Lidar stopped code={self.lidar_process.returncode}")
-            self.lidar_process = None
+        if text.startswith("[debug] "):
+            try:
+                self.latest_debug_payload = json.loads(text[8:])
+            except Exception:
+                pass
+            return
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                payload = json.loads(text)
+            except Exception:
+                return
+            self.latest_status_payload = payload
+            self.mode_state_var.set(f"mode: {payload.get('mode', '-')}")
+            self.side_lock_state_var.set(f"side_lock: {self.latest_debug_payload.get('side_lock', '-')}")
+            self.error_source_state_var.set(f"error_source: {self.latest_debug_payload.get('error_source', '-')}")
+            self.error_state_var.set(f"error_y_used_for_control: {self.latest_debug_payload.get('error_y_used_for_control', '-')}")
+            self.direct_error_state_var.set(f"center_y_direct_error: {self.latest_debug_payload.get('center_y_direct_error', '-')}")
+            self.reverse_error_state_var.set(f"reverse_line_error_y: {self.latest_debug_payload.get('reverse_line_error_y', '-')}")
+            self.heading_state_var.set(f"heading_deg: {payload.get('heading_deg', '-')}")
+            self.cmd_state_var.set(
+                f"cmd_vx: {payload.get('cmd_vx_mps', '-')}   cmd_wz: {payload.get('cmd_wz_deg_s', '-')}"
+            )
+            self.warning_state_var.set(f"warning: {self.latest_debug_payload.get('warning', '-')}")
 
     def _detect_lidar_port(self) -> str:
         preferred = ["/dev/lidar"]
@@ -830,12 +549,16 @@ class PlantLidarGUI:
             return
         if not rclpy.ok():
             rclpy.init()
-        self.scan_topic_active = self.scan_topic_var.get().strip()
+        self.scan_topic_active = self.args.scan_topic
         self.scan_probe = ScanProbe(self.scan_topic_active)
         self.scan_executor = SingleThreadedExecutor()
         self.scan_executor.add_node(self.scan_probe)
         self.scan_thread = threading.Thread(target=self.scan_executor.spin, daemon=True)
         self.scan_thread.start()
+
+    def _ensure_scan_probe_topic(self) -> None:
+        if self.scan_probe is None:
+            self._start_scan_probe()
 
     def _stop_scan_probe(self) -> None:
         if self.scan_executor is not None:
@@ -850,43 +573,39 @@ class PlantLidarGUI:
         if self.scan_thread is not None:
             self.scan_thread.join(timeout=1.0)
         self.scan_thread = None
-        self.scan_topic_active = ""
 
-    def _ensure_scan_probe_topic(self) -> None:
-        desired = self.scan_topic_var.get().strip()
-        if not desired:
-            return
-        if self.scan_probe is None:
-            self._start_scan_probe()
-            return
-        if desired == self.scan_topic_active:
-            return
-        self._log(f"Restarting scan probe on topic {desired}")
-        self._stop_scan_probe()
-        self._start_scan_probe()
+    def _refresh_lidar_state(self) -> None:
+        if self.lidar_process is not None and self.lidar_process.poll() is not None:
+            self.lidar_state_var.set(f"Lidar stopped code={self.lidar_process.returncode}")
+            self.lidar_process = None
 
     def _row_cfg(self) -> RowFollowerConfig:
         return RowFollowerConfig(
-            row_width=float(self.row_width_var.get().strip()),
+            row_width=float(self.args.row_width),
             min_row_width=0.48,
             max_row_width=0.78,
+            lookahead_x=0.6,
             forward_min=0.15,
-            forward_max=float(self.forward_max_var.get().strip()),
+            forward_max=1.60,
             lateral_limit=0.75,
             range_min=0.05,
             range_max=6.0,
             bin_size=0.20,
-            min_points=8,
+            min_points=12,
             min_bins=2,
             min_line_bins=4,
             min_side_points_per_bin=2,
             center_deadband=0.03,
-            left_percentile=30.0,
-            right_percentile=70.0,
-            sensor_yaw_deg=float(self.sensor_yaw_deg_var.get().strip()),
+            left_percentile=20.0,
+            right_percentile=80.0,
+            sensor_yaw_deg=float(self.args.sensor_yaw_deg),
+            lidar_yaw_correction_deg=float(self.args.lidar_yaw_correction_deg),
+            lidar_x_offset_m=float(self.args.lidar_x_offset_m),
+            lidar_y_offset_m=float(self.args.lidar_y_offset_m),
             vehicle_half_width=0.20,
             safety_margin=0.04,
-            center_jump_reject=0.16,
+            center_jump_reject=0.25,
+            one_side_center_jump_reject=0.30,
         )
 
     def _refresh_scan_plot(self) -> None:
@@ -895,97 +614,43 @@ class PlantLidarGUI:
         width = max(1, int(canvas.winfo_width()))
         height = max(1, int(canvas.winfo_height()))
         canvas.create_rectangle(0, 0, width, height, fill="#101418", outline="")
-        canvas.create_text(12, 10, anchor="nw", fill="#e5e7eb", text="front", font=("TkDefaultFont", 10, "bold"))
         self._draw_axes(width, height)
-        self._draw_legend(width)
+        self._draw_vehicle(width, height)
 
         if self.scan_probe is None:
-            canvas.create_text(width / 2, height / 2, fill="#9ca3af", text="No scan subscriber")
             return
         scan, scan_time = self.scan_probe.snapshot()
         if scan is None or (time.monotonic() - scan_time) > 0.5:
             canvas.create_text(width / 2, height / 2, fill="#9ca3af", text="Waiting for /scan")
             return
 
-        cfg = self._row_cfg()
-        estimate, debug = estimate_row(scan, cfg, self.last_good_row_width)
+        estimate, debug = estimate_row(scan, self._row_cfg(), self.last_good_row_width)
         self.latest_estimate = estimate
         self.latest_debug = debug
         if estimate.found and estimate.row_width > 0.0:
             self.last_good_row_width = float(estimate.row_width)
-        sparse_web_points = debug.web_points[::2] if len(debug.web_points) > 80 else debug.web_points
-        self._draw_points(sparse_web_points, width, height, "#475569", 2)
-        self._draw_points(debug.points, width, height, "#60a5fa", 2)
-        self._draw_points(debug.left_points, width, height, "#22c55e", 4)
-        self._draw_points(debug.right_points, width, height, "#f97316", 4)
-        self._draw_points(debug.virtual_left_points, width, height, "#94a3b8", 3)
-        self._draw_points(debug.virtual_right_points, width, height, "#94a3b8", 3)
-        self._draw_points(debug.center_points, width, height, "#f43f5e", 4)
-        self._draw_virtual_polyline(debug.virtual_left_points, width, height, "#94a3b8", 2)
-        self._draw_virtual_polyline(debug.virtual_right_points, width, height, "#94a3b8", 2)
-        self._draw_virtual_polyline(debug.virtual_center_points, width, height, "#cbd5e1", 2)
-        self._draw_target_point(estimate, width, height)
-        self._draw_vehicle(width, height)
-        self.row_state_var.set(
-            "Row: "
-            f"found={estimate.found} "
-            f"mode={estimate.mode} "
-            f"raw_center_y={estimate.raw_center_y:+.3f} "
-            f"filtered_center_y={estimate.center_y:+.3f} "
-            f"reject_reason={estimate.reject_reason or '-'}"
-        )
-        if debug.raw_points.size > 0 and debug.points.size == 0:
-            self.row_state_var.set(
-                "Row: raw scan exists but no points in front window; check Sensor yaw deg (try 180)"
-            )
+
+        self._draw_points(debug.web_points, width, height, "#475569", 2)
+        self._draw_points(debug.left_points, width, height, "#22c55e", 3)
+        self._draw_points(debug.right_points, width, height, "#f97316", 3)
+        self._draw_points(debug.center_points, width, height, "#f43f5e", 3)
+        self._draw_line(debug.left_line, 0.15, 1.6, width, height, "#16a34a", 2)
+        self._draw_line(debug.right_line, 0.15, 1.6, width, height, "#ea580c", 2)
+        self._draw_line_from_points(debug.virtual_left_points, width, height, "#86efac", 2, dash=(6, 4))
+        self._draw_line_from_points(debug.virtual_right_points, width, height, "#fdba74", 2, dash=(6, 4))
+        self._draw_line(debug.center_line, 0.0, 1.0, width, height, "#e11d48", 4)
+        self._draw_line(debug.center_line, 0.0, -1.0, width, height, "#93c5fd", 2, dash=(6, 4))
 
     def _draw_axes(self, width: int, height: int) -> None:
         origin_x = width * 0.5
         origin_y = self._robot_center_y(height)
-        self.plot_canvas.create_line(origin_x, origin_y, origin_x, 18, fill="#334155")
-        self.plot_canvas.create_line(30, origin_y, width - 30, origin_y, fill="#334155")
-        meters_to_pixels = self._meters_to_pixels(width, height)
-        for dist in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
-            radius = dist * meters_to_pixels
-            self.plot_canvas.create_arc(
-                origin_x - radius,
-                origin_y - radius,
-                origin_x + radius,
-                origin_y + radius,
-                start=0,
-                extent=180,
-                style=tk.ARC,
-                outline="#1f2937",
-                width=1,
-            )
-            self.plot_canvas.create_text(origin_x - radius + 10, origin_y - radius + 14, anchor="w", fill="#6b7280", text=f"{dist:.1f} m")
-        for dist in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
-            left = self._project(0.0, +dist, width, height)
-            right = self._project(0.0, -dist, width, height)
-            self.plot_canvas.create_text(left[0] - 8, left[1] - 8, anchor="e", fill="#475569", text=f"{dist:.1f}")
-            self.plot_canvas.create_text(right[0] + 8, right[1] - 8, anchor="w", fill="#475569", text=f"{dist:.1f}")
-
-    def _draw_legend(self, width: int) -> None:
-        entries = [
-            ("raw scan", "#334155"),
-            ("front window", "#60a5fa"),
-            ("left inner", "#22c55e"),
-            ("right inner", "#f97316"),
-            ("center candidate", "#f43f5e"),
-            ("virtual edge", "#94a3b8"),
-        ]
-        x = width - 130
-        y = 14
-        for label, color in entries:
-            self.plot_canvas.create_rectangle(x, y, x + 12, y + 12, fill=color, outline="")
-            self.plot_canvas.create_text(x + 18, y + 6, anchor="w", fill="#e5e7eb", text=label)
-            y += 18
+        self.plot_canvas.create_line(origin_x, 16, origin_x, height - 16, fill="#334155")
+        self.plot_canvas.create_line(20, origin_y, width - 20, origin_y, fill="#334155")
 
     def _draw_vehicle(self, width: int, height: int) -> None:
         cx, cy = self._project(0.0, 0.0, width, height)
         self.plot_canvas.create_rectangle(cx - 14, cy - 18, cx + 14, cy + 18, outline="#f8fafc", width=2)
         self.plot_canvas.create_line(cx, cy, cx, cy - 25, fill="#22d3ee", width=3)
-        self.plot_canvas.create_polygon(cx, cy - 30, cx - 8, cy - 20, cx + 8, cy - 20, fill="#22d3ee", outline="")
 
     def _draw_points(self, points, width: int, height: int, color: str, radius: int) -> None:
         if points is None:
@@ -994,44 +659,40 @@ class PlantLidarGUI:
             x, y = self._project(float(point[0]), float(point[1]), width, height)
             self.plot_canvas.create_oval(x - radius, y - radius, x + radius, y + radius, fill=color, outline="")
 
-    def _draw_line(self, line: tuple[float, float], width: int, height: int, color: str, line_width: int) -> None:
-        x0 = 0.0
-        x1 = float(self.forward_max_var.get().strip())
+    def _draw_line(
+        self,
+        line: tuple[float, float] | None,
+        x0: float,
+        x1: float,
+        width: int,
+        height: int,
+        color: str,
+        line_width: int,
+        dash: tuple[int, int] | None = None,
+    ) -> None:
+        if line is None:
+            return
         a, b = line
         p0 = self._project(x0, a * x0 + b, width, height)
         p1 = self._project(x1, a * x1 + b, width, height)
-        self.plot_canvas.create_line(p0[0], p0[1], p1[0], p1[1], fill=color, width=line_width)
+        self.plot_canvas.create_line(p0[0], p0[1], p1[0], p1[1], fill=color, width=line_width, dash=dash)
 
-    def _draw_polyline(self, points, width: int, height: int, color: str, line_width: int) -> None:
+    def _draw_line_from_points(
+        self,
+        points,
+        width: int,
+        height: int,
+        color: str,
+        line_width: int,
+        dash: tuple[int, int] | None = None,
+    ) -> None:
         if points is None or len(points) < 2:
             return
         coords: list[float] = []
         for point in points:
-            x, y = self._project(float(point[0]), float(point[1]), width, height)
-            coords.extend([x, y])
-        self.plot_canvas.create_line(*coords, fill=color, width=line_width)
-
-    def _draw_virtual_polyline(self, points, width: int, height: int, color: str, line_width: int) -> None:
-        if points is None or len(points) < 2:
-            return
-        for idx in range(len(points) - 1):
-            p0 = self._project(float(points[idx][0]), float(points[idx][1]), width, height)
-            p1 = self._project(float(points[idx + 1][0]), float(points[idx + 1][1]), width, height)
-            self.plot_canvas.create_line(
-                p0[0],
-                p0[1],
-                p1[0],
-                p1[1],
-                fill=color,
-                width=line_width,
-                dash=(6, 4),
-            )
-
-    def _draw_target_point(self, estimate: RowEstimate, width: int, height: int) -> None:
-        if not estimate.found:
-            return
-        x, y = self._project(float(self._row_cfg().lookahead_x), float(estimate.center_y), width, height)
-        self.plot_canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill="#f43f5e", outline="")
+            px, py = self._project(float(point[0]), float(point[1]), width, height)
+            coords.extend([px, py])
+        self.plot_canvas.create_line(*coords, fill=color, width=line_width, dash=dash)
 
     def _project(self, x_m: float, y_m: float, width: int, height: int) -> tuple[float, float]:
         meters_to_pixels = self._meters_to_pixels(width, height)
@@ -1057,29 +718,48 @@ class PlantLidarGUI:
             usable_height / (DISPLAY_RANGE_FRONT_M + DISPLAY_RANGE_BACK_M),
         )
 
+    def _log(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[{stamp}] {text}\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _copy_all_logs(self) -> None:
+        content = self.log_text.get("1.0", "end-1c")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.root.update_idletasks()
+        self._log("Copied all logs to clipboard.")
+
+    def _on_close(self) -> None:
+        if self.status_after_id is not None:
+            self.root.after_cancel(self.status_after_id)
+            self.status_after_id = None
+        self.stop_auto_follow(log_stop=False)
+        self.stop_lidar()
+        self._stop_scan_probe()
+        self.root.destroy()
+
+    def run(self) -> int:
+        self.root.mainloop()
+        return 0
+
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="GUI for manual driving and lidar centerline auto-follow")
+    parser = argparse.ArgumentParser(description="Minimal GUI for lidar centerline auto-follow")
     parser.add_argument("--interface", default="socketcan")
     parser.add_argument("--channel", default="can0")
     parser.add_argument("--bitrate", type=int, default=500000)
-    parser.add_argument("--gear", default="6", choices=["neutral", "4t4d", "crab", "6", "8"])
-    parser.add_argument("--manual-speed", type=float, default=0.20)
-    parser.add_argument("--manual-wz", type=float, default=0.45)
+    parser.add_argument("--gear", default="4t4d")
     parser.add_argument("--scan-topic", default="/scan")
     parser.add_argument("--status-topic", default="/plant_row/status")
     parser.add_argument("--row-width", type=float, default=0.60)
     parser.add_argument("--auto-speed", type=float, default=0.12)
-    parser.add_argument("--k-lat", type=float, default=1.50)
-    parser.add_argument("--k-heading", type=float, default=0.25)
-    parser.add_argument("--center-y-target", type=float, default=0.02)
-    parser.add_argument("--forward-max", type=float, default=1.60)
-    parser.add_argument("--max-wz-deg", type=float, default=1.8)
-    parser.add_argument("--max-heading-wz-deg", type=float, default=0.5)
-    parser.add_argument("--heading-conflict-error-y", type=float, default=0.012)
-    parser.add_argument("--heading-conflict-scale", type=float, default=0.0)
     parser.add_argument("--sensor-yaw-deg", type=float, default=180.0)
-    parser.add_argument("--auto-reverse", action="store_true")
+    parser.add_argument("--lidar-yaw-correction-deg", type=float, default=0.0)
+    parser.add_argument("--lidar-x-offset-m", type=float, default=0.0)
+    parser.add_argument("--lidar-y-offset-m", type=float, default=0.0)
     return parser.parse_args()
 
 

@@ -79,7 +79,7 @@ def _gear_code_for_log(gear: str) -> int:
 @dataclass
 class ControlState:
     body: BodyCommand
-    steering: SteeringCommand
+    steering: SteeringCommand | None
     io: IOCommand
     sequence: int = 0
 
@@ -154,7 +154,7 @@ class CommandSender:
         if self._error is not None:
             raise RuntimeError(f"failed to start CAN sender: {self._error}") from self._error
 
-    def update(self, body: BodyCommand, steering: SteeringCommand, io: IOCommand) -> None:
+    def update(self, body: BodyCommand, steering: SteeringCommand | None, io: IOCommand) -> None:
         with self._lock:
             self._state = ControlState(body=body, steering=steering, io=io, sequence=self._state.sequence + 1)
             self._last_update_ts = time.monotonic()
@@ -206,7 +206,8 @@ class CommandSender:
                 if gear != self._last_sent_gear:
                     self._log_runtime(f"gear request {self._last_sent_gear}->{gear}")
                     controller.send_body(BodyCommand(gear=gear, vx=0.0, vy=0.0, wz=0.0))
-                    controller.send_steering(SteeringCommand(gear=gear, speed=0.0, angle=0.0))
+                    if gear != "4t4d" and state.steering is not None:
+                        controller.send_steering(SteeringCommand(gear=gear, speed=0.0, angle=state.steering.angle))
                     self._last_sent_gear = gear
                     self._active_gear_sync_count = 0
 
@@ -259,10 +260,11 @@ class CommandSender:
                     self._last_unlock_pulse_ts = now
 
                 body_cmd = state.body
+                steering_cmd = state.steering
                 if body_cmd.gear != "crab":
                     controller.send_body(body_cmd)
-                if state.steering.gear != "4t4d":
-                    controller.send_steering(state.steering)
+                if steering_cmd is not None and steering_cmd.gear != "4t4d":
+                    controller.send_steering(steering_cmd)
 
                 io_cmd = state.io
                 unlock_now = self._unlock_sequence.pop(0) if self._unlock_sequence else False
@@ -297,6 +299,8 @@ class CommandSender:
                         "sent_body_vx": body_cmd.vx,
                         "sent_body_vy": body_cmd.vy,
                         "sent_body_wz": body_cmd.wz,
+                        "send_steering_angle": None if steering_cmd is None else float(steering_cmd.angle),
+                        "send_steering_zeroed": bool(steering_cmd is not None and abs(float(steering_cmd.angle)) < 1e-6),
                         "unlock_now": unlock_now,
                         "unlock_fallback": unlock_fallback,
                         "unlock_wait_s": unlock_wait_s,
@@ -373,12 +377,19 @@ class PlantRowFollower(Node):
         self.last_good_row_width = float(args.row_width)
         self.last_found_time = 0.0
         self.last_filtered_center_y = 0.0
+        self.last_good_center_y = 0.0
         self.last_error_y = 0.0
+        self.last_direct_error_y = 0.0
+        self.last_reverse_line_error_y = 0.0
         self.valid_mode_streak = 0
-        self.reverse_non_both_sides_count = 0
-        self.reverse_error_growing_count = 0
         self.last_cmd_vx = 0.0
         self.last_cmd_wz = 0.0
+        self.last_steering_angle = 0.0
+        self.last_steering_feedback_angle = 0.0
+        self.wz_not_following_count = 0
+        self.side_lock = "unknown"
+        self.side_lock_score = {"left": 0, "right": 0, "both": 0}
+        self.stable_center_line: tuple[float, float] | None = None
         self.last_debug: dict[str, Any] = {}
         self.last_good_cmd = BodyCommand(gear=args.gear, vx=0.0, vy=0.0, wz=0.0)
         self.send_state = MotionSendState.create()
@@ -402,9 +413,13 @@ class PlantRowFollower(Node):
             left_percentile=float(args.left_percentile),
             right_percentile=float(args.right_percentile),
             sensor_yaw_deg=float(args.sensor_yaw_deg),
+            lidar_yaw_correction_deg=float(args.lidar_yaw_correction_deg),
+            lidar_x_offset_m=float(args.lidar_x_offset_m),
+            lidar_y_offset_m=float(args.lidar_y_offset_m),
             vehicle_half_width=0.5 * float(args.vehicle_width),
             safety_margin=float(args.safety_margin),
             center_jump_reject=float(args.center_jump_reject),
+            one_side_center_jump_reject=float(args.one_side_center_jump_reject),
         )
         initial_gear = self._normalized_gear()
         self.sender = CommandSender(
@@ -414,7 +429,7 @@ class PlantRowFollower(Node):
             period_s=max(0.02, float(args.control_period)),
             initial_state=ControlState(
                 body=BodyCommand(gear=initial_gear, vx=0.0, vy=0.0, wz=0.0),
-                steering=SteeringCommand(gear=initial_gear, speed=0.0, angle=0.0),
+                steering=SteeringCommand(gear=initial_gear, speed=0.0, angle=self.last_steering_angle),
                 io=IOCommand(light_mode="free" if args.low_beam else "auto", low_beam=bool(args.low_beam)),
             ),
             startup_unlock_cycles=8,
@@ -445,16 +460,23 @@ class PlantRowFollower(Node):
         if not estimate.found:
             return estimate
 
-        self.last_good_row_width = float(estimate.row_width or self.last_good_row_width)
+        self.last_good_row_width = float(self.args.row_width)
+        valid_mode = str(getattr(estimate, "effective_mode", estimate.mode) or "")
         raw_center_y = float(estimate.raw_center_y)
-        if abs(raw_center_y) > float(self.args.center_y_reject_abs):
+        raw_center_limit = (
+            float(self.args.one_side_raw_center_out_of_range)
+            if valid_mode in {"left_only", "right_only"}
+            else float(self.args.raw_center_out_of_range)
+        )
+        if valid_mode in {"left_only", "right_only"} and abs(raw_center_y) > float(self.args.raw_center_out_of_range):
+            estimate.warning = "large_one_side_center"
+        if abs(raw_center_y) > raw_center_limit:
             estimate.found = False
             estimate.mode = "reject"
             estimate.reject_reason = "raw_center_out_of_range"
             return estimate
 
         self.center_history.append((now, raw_center_y))
-        valid_mode = str(getattr(estimate, "effective_mode", estimate.mode) or "")
         if valid_mode in {"both_sides", "left_only", "right_only"}:
             self.valid_mode_streak += 1
         else:
@@ -466,6 +488,20 @@ class PlantRowFollower(Node):
             return estimate
 
         history_center_y = _history_median(self.center_history)
+        center_outlier_held = False
+        center_jump_rejected = False
+        held_last_good_center = False
+        warning = str(getattr(estimate, "warning", "") or "")
+        if abs(history_center_y) > 0.20:
+            history_center_y = float(self.last_good_center_y)
+            warning = "center_outlier_held"
+            center_outlier_held = True
+            held_last_good_center = True
+        elif abs(history_center_y - float(self.last_good_center_y)) > 0.08 and self.valid_mode_streak >= 1:
+            history_center_y = float(self.last_good_center_y)
+            warning = "center_jump_rejected"
+            center_jump_rejected = True
+            held_last_good_center = True
         filtered_center_y = float(self.args.center_y_alpha) * float(self.last_filtered_center_y) + (
             1.0 - float(self.args.center_y_alpha)
         ) * history_center_y
@@ -481,157 +517,294 @@ class PlantRowFollower(Node):
 
         estimate.raw_center_y = history_center_y
         estimate.center_y = filtered_center_y
+        estimate.warning = warning
         self.last_filtered_center_y = filtered_center_y
+        self._update_side_lock(estimate)
+        estimate = self._apply_side_lock(estimate)
+        self.last_good_center_y = float(estimate.center_y)
+        self.last_debug.update(
+            {
+                "center_outlier_held": center_outlier_held,
+                "center_jump_rejected": center_jump_rejected,
+                "held_last_good_center": held_last_good_center,
+                "last_good_center_y": float(self.last_good_center_y),
+            }
+        )
         return estimate
+
+    def _update_side_lock(self, estimate: RowEstimate) -> None:
+        left_bins = int(getattr(estimate, "left_bins", 0) or 0)
+        right_bins = int(getattr(estimate, "right_bins", 0) or 0)
+        if left_bins >= int(self.args.min_bins) and right_bins >= int(self.args.min_bins):
+            dominant = "both"
+        elif left_bins > right_bins:
+            dominant = "left"
+        elif right_bins > left_bins:
+            dominant = "right"
+        else:
+            dominant = "unknown"
+        for key in self.side_lock_score:
+            if key == dominant:
+                self.side_lock_score[key] = min(self.side_lock_score[key] + 1, 20)
+            else:
+                self.side_lock_score[key] = max(self.side_lock_score[key] - 1, 0)
+        if dominant != "unknown" and self.side_lock_score[dominant] >= 3 and self.side_lock == "unknown":
+            self.side_lock = dominant
+        elif dominant != "unknown" and dominant != self.side_lock and self.side_lock_score[dominant] >= 10:
+            self.side_lock = dominant
+
+    def _apply_side_lock(self, estimate: RowEstimate) -> RowEstimate:
+        fixed_row_width = float(self.args.row_width)
+        left_line = getattr(estimate, "left_line", None)
+        right_line = getattr(estimate, "right_line", None)
+        center_line = getattr(estimate, "center_line", None)
+        effective_mode = str(getattr(estimate, "effective_mode", estimate.mode) or "")
+
+        if self.side_lock == "left" and left_line is not None:
+            center_line = (left_line[0], left_line[1] - 0.5 * fixed_row_width)
+            right_line = (left_line[0], left_line[1] - fixed_row_width)
+            effective_mode = "left_only"
+        elif self.side_lock == "right" and right_line is not None:
+            center_line = (right_line[0], right_line[1] + 0.5 * fixed_row_width)
+            left_line = (right_line[0], right_line[1] + fixed_row_width)
+            effective_mode = "right_only"
+        elif self.side_lock == "both" and left_line is not None and right_line is not None:
+            center_line = (
+                0.5 * (left_line[0] + right_line[0]),
+                0.5 * (left_line[1] + right_line[1]),
+            )
+            effective_mode = "both_sides"
+
+        if center_line is None:
+            return estimate
+
+        current_a = float(center_line[0])
+        current_b = float(center_line[1])
+        max_heading_rad = math.radians(8.0)
+        current_a = max(-math.tan(max_heading_rad), min(math.tan(max_heading_rad), current_a))
+        if self.stable_center_line is None:
+            stable_a = current_a
+            stable_b = current_b
+        else:
+            stable_a = 0.8 * float(self.stable_center_line[0]) + 0.2 * current_a
+            stable_b = 0.8 * float(self.stable_center_line[1]) + 0.2 * current_b
+        self.stable_center_line = (stable_a, stable_b)
+
+        estimate.center_line = self.stable_center_line
+        estimate.left_line = left_line
+        estimate.right_line = right_line
+        estimate.effective_mode = effective_mode
+        estimate.heading_rad = math.atan(stable_a)
+        estimate.row_width = fixed_row_width
+        estimate.raw_center_y = stable_b
+        estimate.center_y = stable_b
+        return estimate
+
+    def _set_debug_snapshot(
+        self,
+        *,
+        estimate: RowEstimate,
+        found: bool,
+        control_phase: str,
+        stop_reason: str,
+        final_vx: float,
+        final_wz: float,
+        center_y_target: float | None = None,
+        error_y: float = 0.0,
+        heading_error: float = 0.0,
+        warning: str = "",
+        **extra: Any,
+    ) -> None:
+        mode = str(estimate.mode or "")
+        effective_mode = str(getattr(estimate, "effective_mode", estimate.mode) or "")
+        payload: dict[str, Any] = {
+            "found": found,
+            "control_phase": control_phase,
+            "reverse": bool(self.args.reverse),
+            "calibrated": True,
+            "sensor_yaw_deg": float(self.args.sensor_yaw_deg),
+            "lidar_yaw_correction_deg": float(self.args.lidar_yaw_correction_deg),
+            "lidar_x_offset_m": float(self.args.lidar_x_offset_m),
+            "lidar_y_offset_m": float(self.args.lidar_y_offset_m),
+            "raw_center_y": float(getattr(estimate, "raw_center_y", 0.0) or 0.0),
+            "filtered_center_y": float(getattr(estimate, "center_y", 0.0) or 0.0),
+            "center_y_target": float(center_y_target if center_y_target is not None else float(self.args.center_y_target)),
+            "error_y": float(error_y),
+            "heading_deg": math.degrees(float(heading_error)),
+            "mode": mode,
+            "effective_mode": effective_mode,
+            "left_bins": int(getattr(estimate, "left_bins", 0) or 0),
+            "right_bins": int(getattr(estimate, "right_bins", 0) or 0),
+            "candidate_bins": int(getattr(estimate, "candidate_bins", 0) or 0),
+            "final_vx": float(final_vx),
+            "final_wz_rad": float(final_wz),
+            "final_wz_deg": math.degrees(float(final_wz)),
+            "stop_reason": stop_reason,
+            "warning": warning or str(getattr(estimate, "warning", "") or ""),
+            "reject_reason": str(getattr(estimate, "reject_reason", "") or ""),
+            "row_width": float(getattr(estimate, "row_width", 0.0) or 0.0),
+        }
+        payload.update(extra)
+        self.last_debug = payload
 
     def _make_command(self, estimate: RowEstimate) -> BodyCommand:
         mode = str(getattr(estimate, "effective_mode", estimate.mode) or "")
-        raw_mode = str(estimate.mode or "")
         one_side_mode = mode in {"left_only", "right_only"}
-        k_lat = float(self.args.k_lat)
-        k_heading = float(self.args.k_heading)
         max_wz_deg = min(abs(float(self.args.max_wz_deg)), 5.0)
         max_wz_rad = math.radians(max_wz_deg)
         max_heading_wz_deg = max(0.0, float(self.args.max_heading_wz_deg))
         max_heading_wz_rad = math.radians(max_heading_wz_deg)
+        requested_max_wz_deg = max_wz_deg
         target_speed = float(self.args.speed)
         center_y_target = float(self.args.center_y_target)
-        error_y = float(estimate.center_y - center_y_target)
-        heading_error = float(estimate.heading_rad)
+        line_fit = getattr(estimate, "center_line", None)
+        effective_lookahead_x = float(self.args.reverse_lookahead_x if self.args.reverse else self.args.forward_lookahead_x)
+        target_y = float(estimate.center_y)
+        if line_fit is not None:
+            target_y = float(line_fit[0] * effective_lookahead_x + line_fit[1])
+        direct_error_y = float(estimate.center_y - center_y_target)
+        reverse_line_error_y = float(target_y - center_y_target)
+        error_y = float(direct_error_y)
+        heading_error = float(math.atan(line_fit[0])) if line_fit is not None else float(estimate.heading_rad)
+        heading_deg = math.degrees(heading_error)
+        raw_center_y = float(estimate.raw_center_y)
         reverse = bool(self.args.reverse)
         stop_reason = ""
-
-        if one_side_mode:
-            target_speed = min(target_speed, 0.04)
-            max_wz_deg = min(max_wz_deg, 0.8)
-            max_wz_rad = math.radians(max_wz_deg)
-            k_lat *= 0.5
-            k_heading *= 0.3
-            max_heading_wz_deg = min(max_heading_wz_deg, max_wz_deg)
-            max_heading_wz_rad = math.radians(max_heading_wz_deg)
+        control_phase = "normal_reverse_tracking" if reverse else "forward_tracking"
+        warning = str(getattr(estimate, "warning", "") or "")
+        error_source = "direct_error"
+        reverse_line_rejected = True
+        reverse_line_reject_reason = ""
 
         if abs(error_y) <= float(self.args.control_deadband_y):
             error_y = 0.0
 
-        lateral_term = k_lat * error_y
-        heading_term_raw = k_heading * heading_error
-        heading_term = max(-max_heading_wz_rad, min(max_heading_wz_rad, heading_term_raw))
-        heading_term_limited = heading_term
-        heading_conflict = False
-        if (
-            abs(error_y) > float(self.args.heading_conflict_error_y)
-            and lateral_term * heading_term < 0.0
-        ):
-            heading_conflict = True
-            heading_term *= float(self.args.heading_conflict_scale)
-
-        base_wz = lateral_term + heading_term
-        base_wz_deg = math.degrees(base_wz)
-        wz = -base_wz if reverse else base_wz
-        wz = max(-max_wz_rad, min(max_wz_rad, wz))
-
+        k_lat_eff = float(self.args.k_lat)
+        k_heading_eff = float(self.args.k_heading)
+        heading_term_raw = 0.0
+        heading_term_limited = 0.0
+        base_wz = 0.0
+        wz_raw = 0.0
         slow_ratio = 1.0
-        slow_ratio *= max(0.25, 1.0 - min(1.0, abs(error_y) / max(0.01, self.args.slow_error_y)))
-        speed_mag = target_speed * slow_ratio
-        speed_mag = max(float(self.args.min_speed), min(target_speed, speed_mag))
-        vx = -speed_mag if reverse else speed_mag
+        vx = -abs(target_speed) if reverse else max(float(self.args.min_speed), float(target_speed))
 
         if estimate.reject_reason:
-            self.reverse_non_both_sides_count = 0
-            self.reverse_error_growing_count = 0
             stop_reason = f"reject:{estimate.reject_reason}"
+            control_phase = "emergency_stop"
             vx = 0.0
-            wz = 0.0
-
-        safe_half_width = max(
-            0.0,
-            0.5 * max(float(estimate.row_width), float(self.args.row_width)) - 0.5 * float(self.args.vehicle_width),
-        )
-        safety_stop_band = max(0.0, safe_half_width - float(self.args.safety_margin))
-        stop_error_y = float(self.args.stop_error_y if not one_side_mode else self.args.one_side_stop_error_y)
-        if abs(error_y) > stop_error_y:
-            self.reverse_error_growing_count = 0
-            stop_reason = "large_error_slow"
-            vx = -float(self.args.min_speed) if reverse else float(self.args.min_speed)
-        elif (not one_side_mode) and safety_stop_band > 0.0 and abs(error_y) > safety_stop_band:
-            self.reverse_error_growing_count = 0
-            stop_reason = "safety_band"
-            vx = 0.0
-            wz = 0.0
-
-        if self.args.reverse and not estimate.reject_reason and not stop_reason:
-            reverse_mode_ok = False
-            if mode == "both_sides":
-                reverse_mode_ok = (
-                    int(estimate.left_bins) >= 2
-                    and int(estimate.right_bins) >= 2
-                    and int(estimate.candidate_bins) >= 4
-                )
-            elif mode == "left_only":
-                reverse_mode_ok = int(estimate.left_bins) >= 3 and int(estimate.candidate_bins) >= 3
-            elif mode == "right_only":
-                reverse_mode_ok = int(estimate.right_bins) >= 3 and int(estimate.candidate_bins) >= 3
-
-            if not reverse_mode_ok:
-                self.reverse_non_both_sides_count += 1
-                self.reverse_error_growing_count = 0
-                if self.reverse_non_both_sides_count >= 5:
-                    stop_reason = "reverse_single_side_unstable_stop"
-                    vx = 0.0
-                    wz = 0.0
-                else:
-                    stop_reason = "reverse_single_side_unstable_slow"
-                    speed = min(float(self.args.min_speed), 0.04)
-                    vx = -speed if reverse else speed
-                    wz = 0.0
+            wz_raw = 0.0
+        elif reverse:
+            reverse_line_stable = (
+                math.copysign(1.0, reverse_line_error_y or 1.0) == math.copysign(1.0, direct_error_y or 1.0)
+                and abs(reverse_line_error_y - direct_error_y) < 0.04
+                and abs(heading_deg) < 5.0
+            )
+            if reverse_line_stable:
+                stable_count = int(self.last_debug.get("reverse_line_stable_count", 0)) + 1
             else:
-                self.reverse_non_both_sides_count = 0
-                previous_abs_error = abs(float(self.last_error_y))
-                current_abs_error = abs(error_y)
-                if current_abs_error > 0.03 and current_abs_error > previous_abs_error + 1e-6:
-                    self.reverse_error_growing_count += 1
-                else:
-                    self.reverse_error_growing_count = 0
-                if self.reverse_error_growing_count >= 5:
-                    stop_reason = "reverse_error_growing"
-                    vx = 0.0
-                    wz = 0.0
-        elif not self.args.reverse:
-            self.reverse_non_both_sides_count = 0
-            self.reverse_error_growing_count = 0
+                stable_count = 0
+            if stable_count >= 5:
+                error_y = 0.8 * direct_error_y + 0.2 * reverse_line_error_y
+                error_source = "direct_plus_stable_reverse_line"
+                reverse_line_rejected = False
+            else:
+                error_y = direct_error_y
+                reverse_line_rejected = True
+                reverse_line_reject_reason = "unstable_reverse_line"
+            vx = -abs(target_speed)
+            k_lat_eff = float(self.args.k_reverse_lat)
+            k_heading_eff = float(self.args.k_reverse_heading)
+            max_wz_deg = min(abs(float(self.args.reverse_max_wz_deg)), 5.0)
+            if mode in {"left_only", "right_only"}:
+                k_heading_eff = 0.0
+                max_wz_deg = min(abs(float(self.args.reverse_one_side_max_wz_deg)), 5.0)
+                if abs(raw_center_y) > float(self.args.raw_center_out_of_range):
+                    warning = "large_one_side_center"
+            max_wz_rad = math.radians(max_wz_deg)
+            base_wz = k_lat_eff * error_y + k_heading_eff * heading_error
+            wz_raw = float(self.args.reverse_wz_sign) * base_wz
+        else:
+            effective_lookahead_x = float(self.args.forward_lookahead_x)
+            if line_fit is not None:
+                target_y = float(line_fit[0] * effective_lookahead_x + line_fit[1])
+                reverse_line_error_y = float(target_y - center_y_target)
+                error_y = direct_error_y
+                heading_error = float(math.atan(line_fit[0]))
+                heading_deg = math.degrees(heading_error)
+            if one_side_mode:
+                target_speed = min(target_speed, 0.04)
+                max_wz_deg = min(max_wz_deg, 0.8)
+                max_wz_rad = math.radians(max_wz_deg)
+                k_lat_eff *= 0.5
+                k_heading_eff *= 0.3
+                max_heading_wz_deg = min(max_heading_wz_deg, max_wz_deg)
+                max_heading_wz_rad = math.radians(max_heading_wz_deg)
+            heading_term_raw = k_heading_eff * heading_error
+            heading_term_limited = max(-max_heading_wz_rad, min(max_heading_wz_rad, heading_term_raw))
+            if (
+                abs(error_y) > float(self.args.heading_conflict_error_y)
+                and (k_lat_eff * error_y) * heading_term_limited < 0.0
+            ):
+                heading_term_limited *= float(self.args.heading_conflict_scale)
+            base_wz = k_lat_eff * error_y + heading_term_limited
+            wz_raw = base_wz
+            vx = max(float(self.args.min_speed), float(target_speed))
 
+        base_wz_deg = math.degrees(base_wz)
+        if abs(error_y) < 0.012 and abs(heading_deg) < 1.0:
+            base_wz = 0.0
+            base_wz_deg = 0.0
+            wz_raw = 0.0
+        wz_raw = max(-max_wz_rad, min(max_wz_rad, wz_raw))
+        wz = wz_raw
+        if reverse and abs(vx) > 1e-6:
+            alpha = float(self.args.reverse_wz_smoothing_alpha)
+            wz = alpha * float(self.last_cmd_wz) + (1.0 - alpha) * wz_raw
+            if abs(wz_raw) < abs(float(self.last_cmd_wz)):
+                wz = math.copysign(min(abs(wz), abs(wz_raw)), wz_raw) if abs(wz_raw) > 1e-9 else 0.0
+            max_delta = math.radians(float(self.args.max_wz_delta_deg_per_cycle))
+            delta = wz - float(self.last_cmd_wz)
+            if abs(delta) > max_delta:
+                wz = float(self.last_cmd_wz) + math.copysign(max_delta, delta)
+            wz = max(-max_wz_rad, min(max_wz_rad, wz))
+
+        self.last_direct_error_y = direct_error_y
+        self.last_reverse_line_error_y = reverse_line_error_y
         self.last_error_y = error_y
-        self.last_debug = {
-            "raw_center_y": float(estimate.raw_center_y),
-            "filtered_center_y": float(estimate.center_y),
-            "center_y_target": center_y_target,
-            "error_y": error_y,
-            "heading_deg": math.degrees(heading_error),
-            "mode": raw_mode,
-            "effective_mode": mode,
-            "reject_reason": estimate.reject_reason,
-            "row_width": float(estimate.row_width),
-            "left_bins": int(estimate.left_bins),
-            "right_bins": int(estimate.right_bins),
-            "candidate_bins": int(estimate.candidate_bins),
-            "k_lat": k_lat,
-            "k_heading": k_heading,
-            "reverse": reverse,
-            "lateral_term_deg": math.degrees(lateral_term),
-            "heading_term_deg": math.degrees(heading_term_raw),
-            "heading_term_limited_deg": math.degrees(heading_term_limited),
-            "heading_conflict": heading_conflict,
-            "base_wz_deg": base_wz_deg,
-            "slow_ratio": slow_ratio,
-            "final_vx": vx,
-            "final_wz_rad": wz,
-            "final_wz_deg": math.degrees(wz),
-            "max_wz_deg": max_wz_deg,
-            "max_heading_wz_deg": max_heading_wz_deg,
-            "reverse_non_both_sides_count": int(self.reverse_non_both_sides_count),
-            "reverse_error_growing_count": int(self.reverse_error_growing_count),
-            "stop_reason": stop_reason,
-        }
+        self._set_debug_snapshot(
+            estimate=estimate,
+            found=True,
+            control_phase=control_phase,
+            stop_reason=stop_reason,
+            final_vx=vx,
+            final_wz=wz,
+            center_y_target=center_y_target,
+            error_y=error_y,
+            heading_error=heading_error,
+            warning=warning,
+            side_lock=self.side_lock,
+            center_y_direct_error=direct_error_y,
+            reverse_line_error_y=reverse_line_error_y,
+            error_y_used_for_control=error_y,
+            error_source=error_source,
+            reverse_line_rejected=reverse_line_rejected,
+            reverse_line_reject_reason=reverse_line_reject_reason,
+            target_y=target_y,
+            effective_lookahead_x=effective_lookahead_x,
+            line_slope=0.0 if line_fit is None else float(line_fit[0]),
+            k_lat_eff=k_lat_eff,
+            k_heading_eff=k_heading_eff,
+            base_wz_deg=base_wz_deg,
+            wz_raw_deg=math.degrees(wz_raw),
+            wz_smoothed_deg=math.degrees(wz),
+            slow_ratio=slow_ratio,
+            requested_max_wz_deg=requested_max_wz_deg,
+            effective_max_wz_deg=max_wz_deg,
+            max_wz_deg=max_wz_deg,
+            reverse_wz_sign=float(self.args.reverse_wz_sign),
+            raw_center_warning=warning,
+            reverse_line_stable_count=int(self.last_debug.get("reverse_line_stable_count", 0) + 1 if reverse_line_rejected is False else 0),
+        )
 
         return BodyCommand(gear=self.args.gear, vx=vx, vy=0.0, wz=wz)
 
@@ -653,6 +826,25 @@ class PlantRowFollower(Node):
     def _send_drive(self, gear: str, vx: float, wz: float, force_brake: bool = False) -> None:
         now = time.monotonic()
         gear = self._normalized_gear() if gear in {"6", "8"} else gear
+        steering_angle = self.last_steering_angle
+        steering_zeroed = True
+        steering_assist_active = False
+        if gear == "4t4d" and bool(self.args.enable_4t4d_steering_assist):
+            speed_abs = max(abs(vx), float(self.args.steering_assist_min_speed_mps))
+            steering_angle = math.degrees(
+                math.atan(
+                    float(self.args.steering_assist_wheelbase_m) * float(wz) / max(speed_abs, 1e-6)
+                )
+            ) * float(self.args.steering_assist_gain)
+            steering_angle = max(
+                -abs(float(self.args.steering_assist_max_angle_deg)),
+                min(abs(float(self.args.steering_assist_max_angle_deg)), steering_angle),
+            )
+            steering_zeroed = abs(steering_angle) < 1e-6
+            steering_assist_active = True
+            steering_cmd = SteeringCommand(gear=gear, speed=0.0, angle=steering_angle)
+        else:
+            steering_cmd = None if gear == "4t4d" else SteeringCommand(gear=gear, speed=0.0, angle=steering_angle)
 
         motion_active = gear not in {"park", "neutral"} and (abs(vx) > 1e-6 or abs(wz) > 1e-6)
         io_cmd = IOCommand(
@@ -662,7 +854,7 @@ class PlantRowFollower(Node):
         )
         self.sender.update(
             BodyCommand(gear=gear, vx=vx, vy=0.0, wz=wz),
-            SteeringCommand(gear=gear, speed=0.0, angle=0.0),
+            steering_cmd,
             io_cmd,
         )
         if motion_active:
@@ -678,8 +870,33 @@ class PlantRowFollower(Node):
         unlock_now = bool(runtime.get("unlock_now", False))
         body_feedback_gear = _normalize_feedback_gear(motion.get("gear"))
         steering_feedback_gear = _normalize_feedback_gear(steering.get("gear"))
+        steering_feedback_angle = float(steering.get("wheel_angle_deg", 0.0) or 0.0)
+        self.last_steering_feedback_angle = steering_feedback_angle
         fb_vx = float(motion.get("vx_mps", motion.get("vx", 0.0)) or 0.0)
         fb_wz = float(motion.get("wz_dps", motion.get("wz", 0.0)) or 0.0)
+        cmd_wz_deg_s = math.degrees(wz)
+        wz_following = not (abs(cmd_wz_deg_s) > 0.5 and abs(fb_wz) < 0.05)
+        if wz_following:
+            self.wz_not_following_count = 0
+        else:
+            self.wz_not_following_count += 1
+            if self.wz_not_following_count == 5:
+                self.get_logger().warning("wz_not_following")
+
+        if self.last_debug:
+            self.last_debug.update(
+                {
+                    "cmd_wz_deg_s": cmd_wz_deg_s,
+                    "fb_wz": fb_wz,
+                    "wz_following": wz_following,
+                    "wz_not_following_count": int(self.wz_not_following_count),
+                    "send_body_wz": float(runtime.get("sent_body_wz", wz)),
+                    "send_steering_angle": steering_angle if steering_cmd is not None else runtime.get("send_steering_angle", None),
+                    "send_steering_zeroed": steering_zeroed if steering_cmd is not None else bool(runtime.get("send_steering_zeroed", False)),
+                    "steering_assist_active": steering_assist_active,
+                    "fb_steering_angle_deg": steering_feedback_angle,
+                }
+            )
 
         if now - self.send_state.last_cmd_log_ts >= 0.5:
             self.get_logger().info(
@@ -688,7 +905,7 @@ class PlantRowFollower(Node):
                 f"wz_rad={wz:+.3f} wz_deg={math.degrees(wz):+.3f} max_wz_deg={min(abs(float(self.args.max_wz_deg)), 5.0):.3f} "
                 f"unlock={unlock_now} fb_unlock={reported_unlock_ok} "
                 f"fb_body_gear={body_feedback_gear or '-'} fb_steer_gear={steering_feedback_gear or '-'} "
-                f"fb_vx={fb_vx:+.3f} fb_wz={fb_wz:+.3f}"
+                f"fb_vx={fb_vx:+.3f} fb_wz={fb_wz:+.3f} steer_angle={steering_feedback_angle:+.3f}"
             )
             self.send_state.last_cmd_log_ts = now
 
@@ -699,6 +916,14 @@ class PlantRowFollower(Node):
             scan_age = now - self.last_scan_time if self.last_scan is not None else float("inf")
         if scan is None or scan_age > float(self.args.scan_timeout):
             self.last_estimate = RowEstimate(found=False, mode="scan_timeout")
+            self._set_debug_snapshot(
+                estimate=self.last_estimate,
+                found=False,
+                control_phase="emergency_stop",
+                stop_reason="scan_timeout",
+                final_vx=0.0,
+                final_wz=0.0,
+            )
             self._send_stop()
             return
 
@@ -712,17 +937,16 @@ class PlantRowFollower(Node):
             self.last_cmd_vx = float(cmd.vx)
             self.last_cmd_wz = float(cmd.wz)
             self._send_drive(cmd.gear, float(cmd.vx), float(cmd.wz))
-        elif now - self.last_found_time <= float(self.args.lost_hold_s):
-            hold_cmd = BodyCommand(
-                gear=self.last_good_cmd.gear,
-                vx=float(self.last_good_cmd.vx) * float(self.args.lost_hold_speed_scale),
-                vy=0.0,
-                wz=float(self.last_good_cmd.wz) * float(self.args.lost_hold_wz_scale),
-            )
-            self.last_cmd_vx = float(hold_cmd.vx)
-            self.last_cmd_wz = float(hold_cmd.wz)
-            self._send_drive(hold_cmd.gear, hold_cmd.vx, hold_cmd.wz)
         else:
+            self._set_debug_snapshot(
+                estimate=estimate,
+                found=False,
+                control_phase="emergency_stop",
+                stop_reason=estimate.reject_reason or estimate.mode or "lost",
+                final_vx=0.0,
+                final_wz=0.0,
+                warning=str(getattr(estimate, "warning", "") or ""),
+            )
             self._send_stop()
 
     def _publish_status(self) -> None:
@@ -753,30 +977,53 @@ class PlantRowFollower(Node):
                 "[debug] "
                 + json.dumps(
                     {
+                        "found": bool(self.last_debug.get("found", False)),
+                        "calibrated": bool(self.last_debug.get("calibrated", False)),
+                        "sensor_yaw_deg": round(float(self.last_debug.get("sensor_yaw_deg", 0.0)), 4),
+                        "lidar_yaw_correction_deg": round(float(self.last_debug.get("lidar_yaw_correction_deg", 0.0)), 4),
+                        "lidar_x_offset_m": round(float(self.last_debug.get("lidar_x_offset_m", 0.0)), 4),
+                        "lidar_y_offset_m": round(float(self.last_debug.get("lidar_y_offset_m", 0.0)), 4),
+                        "reverse": bool(self.last_debug.get("reverse", False)),
+                        "effective_mode": self.last_debug.get("effective_mode", ""),
+                        "side_lock": self.last_debug.get("side_lock", "unknown"),
                         "raw_center_y": round(float(self.last_debug.get("raw_center_y", 0.0)), 4),
                         "filtered_center_y": round(float(self.last_debug.get("filtered_center_y", 0.0)), 4),
                         "center_y_target": round(float(self.last_debug.get("center_y_target", 0.0)), 4),
+                        "center_y_direct_error": round(float(self.last_debug.get("center_y_direct_error", 0.0)), 4),
+                        "reverse_line_error_y": round(float(self.last_debug.get("reverse_line_error_y", 0.0)), 4),
+                        "error_y_used_for_control": round(float(self.last_debug.get("error_y_used_for_control", 0.0)), 4),
+                        "error_source": self.last_debug.get("error_source", ""),
+                        "reverse_line_rejected": bool(self.last_debug.get("reverse_line_rejected", False)),
+                        "reverse_line_reject_reason": self.last_debug.get("reverse_line_reject_reason", ""),
+                        "center_jump_rejected": bool(self.last_debug.get("center_jump_rejected", False)),
+                        "center_outlier_held": bool(self.last_debug.get("center_outlier_held", False)),
+                        "held_last_good_center": bool(self.last_debug.get("held_last_good_center", False)),
+                        "last_good_center_y": round(float(self.last_debug.get("last_good_center_y", 0.0)), 4),
                         "error_y": round(float(self.last_debug.get("error_y", 0.0)), 4),
                         "heading_deg": round(float(self.last_debug.get("heading_deg", 0.0)), 4),
-                        "drive_dir": round(float(self.last_debug.get("drive_dir", 1.0)), 4),
-                        "mode": self.last_debug.get("mode", ""),
-                        "effective_mode": self.last_debug.get("effective_mode", ""),
-                        "reject_reason": self.last_debug.get("reject_reason", ""),
-                        "row_width": round(float(self.last_debug.get("row_width", 0.0)), 4),
-                        "left_bins": int(self.last_debug.get("left_bins", 0)),
-                        "right_bins": int(self.last_debug.get("right_bins", 0)),
-                        "candidate_bins": int(self.last_debug.get("candidate_bins", 0)),
-                        "k_lat": round(float(self.last_debug.get("k_lat", 0.0)), 4),
-                        "k_heading": round(float(self.last_debug.get("k_heading", 0.0)), 4),
-                        "reverse": bool(self.last_debug.get("reverse", False)),
+                        "k_lat_eff": round(float(self.last_debug.get("k_lat_eff", 0.0)), 4),
+                        "k_heading_eff": round(float(self.last_debug.get("k_heading_eff", 0.0)), 4),
                         "base_wz_deg": round(float(self.last_debug.get("base_wz_deg", 0.0)), 4),
+                        "wz_raw_deg": round(float(self.last_debug.get("wz_raw_deg", 0.0)), 4),
+                        "wz_smoothed_deg": round(float(self.last_debug.get("wz_smoothed_deg", 0.0)), 4),
                         "final_vx": round(float(self.last_debug.get("final_vx", 0.0)), 4),
-                        "final_wz_rad": round(float(self.last_debug.get("final_wz_rad", 0.0)), 4),
                         "final_wz_deg": round(float(self.last_debug.get("final_wz_deg", 0.0)), 4),
+                        "cmd_vx": round(float(self.last_cmd_vx), 4),
+                        "cmd_wz_deg_s": round(float(self.last_debug.get("cmd_wz_deg_s", 0.0)), 4),
+                        "fb_wz": round(float(self.last_debug.get("fb_wz", 0.0)), 4),
+                        "wz_following": bool(self.last_debug.get("wz_following", False)),
+                        "wz_not_following_count": int(self.last_debug.get("wz_not_following_count", 0)),
+                        "send_body_wz": round(float(self.last_debug.get("send_body_wz", 0.0)), 4),
+                        "send_steering_angle": self.last_debug.get("send_steering_angle", None),
+                        "send_steering_zeroed": bool(self.last_debug.get("send_steering_zeroed", False)),
+                        "steering_assist_active": bool(self.last_debug.get("steering_assist_active", False)),
+                        "fb_steering_angle_deg": round(float(self.last_debug.get("fb_steering_angle_deg", 0.0)), 4),
+                        "requested_max_wz_deg": round(float(self.last_debug.get("requested_max_wz_deg", 0.0)), 4),
+                        "effective_max_wz_deg": round(float(self.last_debug.get("effective_max_wz_deg", 0.0)), 4),
                         "max_wz_deg": round(float(self.last_debug.get("max_wz_deg", 0.0)), 4),
-                        "slow_ratio": round(float(self.last_debug.get("slow_ratio", 0.0)), 4),
-                        "reverse_non_both_sides_count": int(self.last_debug.get("reverse_non_both_sides_count", 0)),
-                        "reverse_error_growing_count": int(self.last_debug.get("reverse_error_growing_count", 0)),
+                        "reverse_wz_sign": round(float(self.last_debug.get("reverse_wz_sign", 0.0)), 4),
+                        "raw_center_warning": self.last_debug.get("raw_center_warning", ""),
+                        "reject_reason": self.last_debug.get("reject_reason", ""),
                         "stop_reason": self.last_debug.get("stop_reason", ""),
                     },
                     ensure_ascii=True,
@@ -819,6 +1066,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-row-width", type=float, default=0.48)
     parser.add_argument("--max-row-width", type=float, default=0.78)
     parser.add_argument("--lookahead-x", type=float, default=0.75)
+    parser.add_argument("--forward-lookahead-x", type=float, default=0.6)
+    parser.add_argument("--reverse-lookahead-x", type=float, default=-0.6)
     parser.add_argument("--forward-min", type=float, default=0.15)
     parser.add_argument("--forward-max", type=float, default=1.60)
     parser.add_argument("--lateral-limit", type=float, default=0.75)
@@ -833,18 +1082,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--left-percentile", type=float, default=20.0)
     parser.add_argument("--right-percentile", type=float, default=80.0)
     parser.add_argument("--sensor-yaw-deg", type=float, default=180.0)
+    parser.add_argument("--lidar-yaw-correction-deg", type=float, default=0.0)
+    parser.add_argument("--lidar-x-offset-m", type=float, default=0.0)
+    parser.add_argument("--lidar-y-offset-m", type=float, default=0.0)
     parser.add_argument("--control-deadband-y", type=float, default=0.004)
     parser.add_argument("--slow-error-y", type=float, default=0.04)
     parser.add_argument("--stop-error-y", type=float, default=0.065)
     parser.add_argument("--slow-heading-rad", type=float, default=0.18)
     parser.add_argument("--safety-margin", type=float, default=0.03)
-    parser.add_argument("--center-jump-reject", type=float, default=0.16)
+    parser.add_argument("--center-jump-reject", type=float, default=0.25)
+    parser.add_argument("--one-side-center-jump-reject", type=float, default=0.30)
     parser.add_argument("--center-y-reject-abs", type=float, default=0.16)
+    parser.add_argument("--raw-center-out-of-range", type=float, default=0.20)
+    parser.add_argument("--one-side-raw-center-out-of-range", type=float, default=0.28)
     parser.add_argument("--one-side-stop-error-y", type=float, default=0.18)
     parser.add_argument("--one-side-safety-stop-band", type=float, default=0.18)
     parser.add_argument("--control-period", type=float, default=0.05)
     parser.add_argument("--status-period", type=float, default=0.20)
-    parser.add_argument("--scan-timeout", type=float, default=0.30)
+    parser.add_argument("--scan-timeout", type=float, default=1.0)
     parser.add_argument("--history-window-s", type=float, default=0.40)
     parser.add_argument("--min-center-history", type=int, default=2)
     parser.add_argument("--center-y-alpha", type=float, default=0.75)
@@ -852,6 +1107,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lost-hold-s", type=float, default=0.15)
     parser.add_argument("--lost-hold-speed-scale", type=float, default=0.35)
     parser.add_argument("--lost-hold-wz-scale", type=float, default=0.0)
+    parser.add_argument("--reverse-min-speed", type=float, default=0.04)
+    parser.add_argument("--reverse-one-side-speed", type=float, default=0.10)
+    parser.add_argument("--reverse-both-sides-speed", type=float, default=0.12)
+    parser.add_argument("--reverse-max-wz-deg", type=float, default=1.2)
+    parser.add_argument("--reverse-one-side-max-wz-deg", type=float, default=0.9)
+    parser.add_argument("--reverse-both-sides-k-lat", type=float, default=1.2)
+    parser.add_argument("--reverse-both-sides-k-heading", type=float, default=0.15)
+    parser.add_argument("--reverse-one-side-k-lat", type=float, default=1.0)
+    parser.add_argument("--k-reverse-lat", type=float, default=1.0)
+    parser.add_argument("--k-reverse-heading", type=float, default=0.2)
+    parser.add_argument("--reverse-wz-sign", type=float, default=1.0)
+    parser.add_argument("--reverse-error-stop", type=float, default=0.28)
+    parser.add_argument("--reverse-wz-smoothing-alpha", type=float, default=0.3)
+    parser.add_argument("--max-wz-delta-deg-per-cycle", type=float, default=0.4)
+    parser.add_argument("--enable-4t4d-steering-assist", action="store_true")
+    parser.add_argument("--steering-assist-wheelbase-m", type=float, default=0.85)
+    parser.add_argument("--steering-assist-gain", type=float, default=1.0)
+    parser.add_argument("--steering-assist-max-angle-deg", type=float, default=12.0)
+    parser.add_argument("--steering-assist-min-speed-mps", type=float, default=0.05)
     parser.add_argument("--low-beam", action="store_true")
     parser.add_argument("--reverse", action="store_true")
     return parser.parse_args()
