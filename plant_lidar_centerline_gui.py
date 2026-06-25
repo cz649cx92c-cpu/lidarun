@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import signal
 import subprocess
@@ -52,7 +53,7 @@ if str(CONTROL_ROOT) not in sys.path:
     sys.path.insert(0, str(CONTROL_ROOT))
 
 from fw_mini_controller import FWMiniController  # noqa: E402
-from row_geometry import RowDebugData, RowEstimate, RowFollowerConfig, estimate_row  # noqa: E402
+from row_geometry import RowDebugData, RowEstimate, RowFollowerConfig, blend_line, estimate_row  # noqa: E402
 
 import rclpy  # noqa: E402
 from rclpy.executors import SingleThreadedExecutor  # noqa: E402
@@ -121,6 +122,8 @@ class PlantLidarGUI:
         self.root.minsize(820, 560)
 
         self.auto_process: subprocess.Popen | None = None
+        self.last_auto_exit_code: int | None = None
+        self.last_auto_exit_logged = False
         self.auto_log_lock = threading.Lock()
         self.auto_log_lines: list[str] = []
         self.lidar_process: subprocess.Popen | None = None
@@ -151,8 +154,24 @@ class PlantLidarGUI:
             center_line=None,
         )
         self.last_good_row_width = float(args.row_width)
+        self.preview_center_line: tuple[float, float] | None = None
+        self.preview_left_line: tuple[float, float] | None = None
+        self.preview_right_line: tuple[float, float] | None = None
+        self.preview_center_y = 0.0
+        self.preview_heading_deg = 0.0
+        self.last_display_points = []
+        self.last_display_left_points = []
+        self.last_display_right_points = []
+        self.last_display_center_points = []
+        self.last_display_virtual_left_points = []
+        self.last_display_virtual_right_points = []
+        self.last_display_left_line: tuple[float, float] | None = None
+        self.last_display_right_line: tuple[float, float] | None = None
+        self.last_display_center_line: tuple[float, float] | None = None
+        self.last_display_time = 0.0
 
         self.speed_var = tk.StringVar(value=f"{args.auto_speed:.2f}")
+        self.center_target_var = tk.StringVar(value=f"{getattr(args, 'center_y_target', 0.0):.3f}")
         self.yaw_corr_var = tk.StringVar(value=f"{args.lidar_yaw_correction_deg:.2f}")
         self.x_offset_var = tk.StringVar(value=f"{args.lidar_x_offset_m:.3f}")
         self.y_offset_var = tk.StringVar(value=f"{args.lidar_y_offset_m:.3f}")
@@ -160,14 +179,17 @@ class PlantLidarGUI:
         self.lidar_state_var = tk.StringVar(value="Lidar stopped")
         self.auto_state_var = tk.StringVar(value="stopped")
         self.mode_state_var = tk.StringVar(value="mode: -")
-        self.side_lock_state_var = tk.StringVar(value="side_lock: -")
-        self.error_source_state_var = tk.StringVar(value="error_source: -")
         self.error_state_var = tk.StringVar(value="error_y: -")
         self.direct_error_state_var = tk.StringVar(value="center_y_direct_error: -")
-        self.reverse_error_state_var = tk.StringVar(value="reverse_line_error_y: -")
         self.heading_state_var = tk.StringVar(value="heading_deg: -")
+        self.reverse_steer_sign_state_var = tk.StringVar(value="reverse_steer_sign: -")
+        self.frame_state_var = tk.StringVar(value="display/control frame: - / -")
+        self.error_source_state_var = tk.StringVar(value="error_source: -")
+        self.reverse_error_state_var = tk.StringVar(value="reverse_line_error_y: -")
+        self.suggested_center_state_var = tk.StringVar(value="suggested_center_y_target: -")
         self.cmd_state_var = tk.StringVar(value="cmd_vx: -   cmd_wz: -")
         self.fb_state_var = tk.StringVar(value="fb_vx: -   fb_wz: -")
+        self.display_state_var = tk.StringVar(value="display_hold: false   points: 0   last points age: -")
         self.calib_state_var = tk.StringVar(value=self._calibration_status_text())
         self.warning_state_var = tk.StringVar(value="warning: -")
 
@@ -193,14 +215,16 @@ class PlantLidarGUI:
         top.columnconfigure(1, weight=0)
         ttk.Label(top, text="Speed:").grid(row=0, column=0, sticky="w")
         ttk.Entry(top, textvariable=self.speed_var, width=10).grid(row=0, column=1, sticky="w", padx=(6, 12))
-        ttk.Button(top, text="Auto Forward", command=self.start_auto_forward).grid(row=0, column=2, padx=4)
-        ttk.Button(top, text="Auto Reverse", command=self.start_auto_reverse).grid(row=0, column=3, padx=4)
-        ttk.Button(top, text="Stop", command=self.stop_auto_follow).grid(row=0, column=4, padx=4)
+        ttk.Label(top, text="Center target m:").grid(row=0, column=2, sticky="e")
+        ttk.Entry(top, textvariable=self.center_target_var, width=10).grid(row=0, column=3, sticky="w", padx=(6, 12))
+        ttk.Button(top, text="Auto Forward", command=self.start_auto_forward).grid(row=0, column=4, padx=4)
+        ttk.Button(top, text="Auto Reverse", command=self.start_auto_reverse).grid(row=0, column=5, padx=4)
+        ttk.Button(top, text="Stop", command=self.stop_auto_follow).grid(row=0, column=6, padx=4)
         ttk.Label(top, text="Yaw corr deg:").grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Entry(top, textvariable=self.yaw_corr_var, width=10).grid(row=1, column=1, sticky="w", padx=(6, 12), pady=(8, 0))
-        ttk.Label(top, text="X offset m:").grid(row=1, column=2, sticky="e", pady=(8, 0))
+        ttk.Label(top, text="Vertical offset m:").grid(row=1, column=2, sticky="e", pady=(8, 0))
         ttk.Entry(top, textvariable=self.x_offset_var, width=10).grid(row=1, column=3, sticky="w", pady=(8, 0))
-        ttk.Label(top, text="Y offset m:").grid(row=1, column=4, sticky="e", pady=(8, 0))
+        ttk.Label(top, text="Horizontal offset m:").grid(row=1, column=4, sticky="e", pady=(8, 0))
         ttk.Entry(top, textvariable=self.y_offset_var, width=10).grid(row=1, column=5, sticky="w", pady=(8, 0), padx=(6, 12))
         ttk.Button(top, text="Apply Calib", command=self.apply_calibration).grid(row=1, column=6, padx=4, pady=(8, 0))
         ttk.Button(top, text="Save Calib", command=self.save_calibration).grid(row=1, column=7, padx=4, pady=(8, 0))
@@ -223,14 +247,17 @@ class PlantLidarGUI:
                 self.lidar_state_var,
                 self.auto_state_var,
                 self.mode_state_var,
-                self.side_lock_state_var,
-                self.error_source_state_var,
                 self.error_state_var,
                 self.direct_error_state_var,
-                self.reverse_error_state_var,
                 self.heading_state_var,
+                self.reverse_steer_sign_state_var,
+                self.frame_state_var,
+                self.error_source_state_var,
+                self.reverse_error_state_var,
+                self.suggested_center_state_var,
                 self.cmd_state_var,
                 self.fb_state_var,
+                self.display_state_var,
                 self.calib_state_var,
                 self.warning_state_var,
             ]
@@ -266,7 +293,11 @@ class PlantLidarGUI:
         self._refresh_scan_plot()
 
         if self.auto_process is not None and self.auto_process.poll() is not None:
-            self.auto_state_var.set(f"Auto stopped code={self.auto_process.returncode}")
+            self.last_auto_exit_code = self.auto_process.returncode
+            if not self.last_auto_exit_logged:
+                self._log(f"Auto exited with code {self.auto_process.returncode}.")
+                self.last_auto_exit_logged = True
+            self.auto_state_var.set(f"Auto exited code={self.auto_process.returncode}")
             self.auto_process = None
         if self.auto_state_var.get() == "stopped":
             self.cmd_state_var.set("cmd_vx: 0.00   cmd_wz: 0.00")
@@ -285,8 +316,8 @@ class PlantLidarGUI:
     def _calibration_status_text(self) -> str:
         return (
             f"yaw_corr_deg: {float(self.args.lidar_yaw_correction_deg):+.2f}   "
-            f"x_offset_m: {float(self.args.lidar_x_offset_m):+.3f}   "
-            f"y_offset_m: {float(self.args.lidar_y_offset_m):+.3f}"
+            f"vertical_offset_m: {float(self.args.lidar_x_offset_m):+.3f}   "
+            f"horizontal_offset_m: {float(self.args.lidar_y_offset_m):+.3f}"
         )
 
     def apply_calibration(self) -> None:
@@ -353,17 +384,32 @@ class PlantLidarGUI:
             + f" --gear {self.args.gear}"
             + f" --speed {speed}"
             + f" --row-width {float(self.args.row_width)}"
+            + f" --center-y-target {float(self.center_target_var.get().strip())}"
             + f" --sensor-yaw-deg {float(self.args.sensor_yaw_deg)}"
             + f" --lidar-yaw-correction-deg {float(self.args.lidar_yaw_correction_deg)}"
             + f" --lidar-x-offset-m {float(self.args.lidar_x_offset_m)}"
             + f" --lidar-y-offset-m {float(self.args.lidar_y_offset_m)}"
             + f" --forward-lookahead-x 0.6"
             + f" --reverse-lookahead-x -0.6"
-            + f" --reverse-max-wz-deg 1.2"
-            + f" --reverse-one-side-max-wz-deg 0.9"
-            + f" --k-reverse-lat 1.0"
-            + f" --k-reverse-heading 0.2"
-            + f" --reverse-wz-sign 1.0"
+            + f" --control-deadband-y 0.001"
+            + f" --forward-lost-hold-sec 0.35"
+            + f" --forward-lost-stop-sec 0.50"
+            + f" --forward-lost-hold-wz-scale 0.5"
+            + f" --forward-lost-hold-max-wz-deg 0.6"
+            + f" --reverse-lost-hold-sec 0.35"
+            + f" --reverse-lost-stop-sec 0.80"
+            + f" --reverse-lost-hold-max-wz-deg 1.5"
+            + f" --reverse-lost-soft-max-wz-deg 0.8"
+            + f" --k-heading 0.05"
+            + f" --reverse-min-wz-deg 0.5"
+            + f" --reverse-max-wz-deg 5.0"
+            + f" --reverse-one-side-max-wz-deg 5.0"
+            + f" --reverse-wz-enable-error-y 0.012"
+            + f" --reverse-wz-enable-heading-deg 1.0"
+            + f" --reverse-sign-hold-error-y 0.0"
+            + f" --k-reverse-lat 25.0"
+            + f" --k-reverse-heading 0.03"
+            + f" --reverse-steer-sign 1.0"
             + (" --reverse" if reverse else "")
         )
         return ["bash", "-lc", cmd]
@@ -390,6 +436,8 @@ class PlantLidarGUI:
             self.auto_state_var.set(f"Auto start failed: {exc}")
             self._log(f"Auto start failed: {exc}")
             return
+        self.last_auto_exit_code = None
+        self.last_auto_exit_logged = False
         self.auto_state_var.set("Auto reverse" if reverse else "Auto forward")
         self._log("Auto reverse started." if reverse else "Auto forward started.")
         threading.Thread(target=self._read_auto_output, daemon=True).start()
@@ -404,6 +452,8 @@ class PlantLidarGUI:
                     self.auto_process.kill()
                 except Exception:
                     pass
+        if self.auto_process is not None:
+            self.last_auto_exit_code = self.auto_process.poll()
         self.auto_process = None
         self.auto_state_var.set("stopped")
         self.cmd_state_var.set("cmd_vx: 0.00   cmd_wz: 0.00")
@@ -418,7 +468,11 @@ class PlantLidarGUI:
             text = line.rstrip()
             with self.auto_log_lock:
                 self.auto_log_lines.append(text)
-                self.auto_log_lines = self.auto_log_lines[-200:]
+                self.auto_log_lines = self.auto_log_lines[-1000:]
+        returncode = process.poll()
+        with self.auto_log_lock:
+            self.auto_log_lines.append(f"[auto] process exited code={returncode}")
+            self.auto_log_lines = self.auto_log_lines[-1000:]
 
     def start_lidar(self) -> None:
         if self.lidar_process is not None and self.lidar_process.poll() is None:
@@ -522,12 +576,27 @@ class PlantLidarGUI:
                 return
             self.latest_status_payload = payload
             self.mode_state_var.set(f"mode: {payload.get('mode', '-')}")
-            self.side_lock_state_var.set(f"side_lock: {self.latest_debug_payload.get('side_lock', '-')}")
-            self.error_source_state_var.set(f"error_source: {self.latest_debug_payload.get('error_source', '-')}")
             self.error_state_var.set(f"error_y_used_for_control: {self.latest_debug_payload.get('error_y_used_for_control', '-')}")
             self.direct_error_state_var.set(f"center_y_direct_error: {self.latest_debug_payload.get('center_y_direct_error', '-')}")
-            self.reverse_error_state_var.set(f"reverse_line_error_y: {self.latest_debug_payload.get('reverse_line_error_y', '-')}")
             self.heading_state_var.set(f"heading_deg: {payload.get('heading_deg', '-')}")
+            self.reverse_steer_sign_state_var.set(
+                f"reverse_steer_sign: {self.latest_debug_payload.get('reverse_steer_sign', '-')}"
+            )
+            self.frame_state_var.set(
+                "display/control frame: "
+                f"{self.latest_debug_payload.get('display_frame', '-')} / "
+                f"{self.latest_debug_payload.get('control_frame', '-')}"
+            )
+            self.error_source_state_var.set(
+                f"error_source: {self.latest_debug_payload.get('error_source', '-')}"
+            )
+            self.reverse_error_state_var.set(
+                f"reverse_line_error_y: {self.latest_debug_payload.get('reverse_line_error_y', '-')}"
+            )
+            self.suggested_center_state_var.set(
+                "suggested_center_y_target: "
+                f"{self.latest_debug_payload.get('suggested_center_y_target', '-')}"
+            )
             self.cmd_state_var.set(
                 f"cmd_vx: {payload.get('cmd_vx_mps', '-')}   cmd_wz: {payload.get('cmd_wz_deg_s', '-')}"
             )
@@ -585,9 +654,9 @@ class PlantLidarGUI:
             min_row_width=0.48,
             max_row_width=0.78,
             lookahead_x=0.6,
-            forward_min=0.15,
-            forward_max=1.60,
-            lateral_limit=0.75,
+            forward_min=0.25,
+            forward_max=1.20,
+            lateral_limit=0.60,
             range_min=0.05,
             range_max=6.0,
             bin_size=0.20,
@@ -602,6 +671,7 @@ class PlantLidarGUI:
             lidar_yaw_correction_deg=float(self.args.lidar_yaw_correction_deg),
             lidar_x_offset_m=float(self.args.lidar_x_offset_m),
             lidar_y_offset_m=float(self.args.lidar_y_offset_m),
+            boundary_max_gap_x=0.45,
             vehicle_half_width=0.20,
             safety_margin=0.04,
             center_jump_reject=0.25,
@@ -630,16 +700,111 @@ class PlantLidarGUI:
         if estimate.found and estimate.row_width > 0.0:
             self.last_good_row_width = float(estimate.row_width)
 
-        self._draw_points(debug.web_points, width, height, "#475569", 2)
-        self._draw_points(debug.left_points, width, height, "#22c55e", 3)
-        self._draw_points(debug.right_points, width, height, "#f97316", 3)
-        self._draw_points(debug.center_points, width, height, "#f43f5e", 3)
-        self._draw_line(debug.left_line, 0.15, 1.6, width, height, "#16a34a", 2)
-        self._draw_line(debug.right_line, 0.15, 1.6, width, height, "#ea580c", 2)
-        self._draw_line_from_points(debug.virtual_left_points, width, height, "#86efac", 2, dash=(6, 4))
-        self._draw_line_from_points(debug.virtual_right_points, width, height, "#fdba74", 2, dash=(6, 4))
-        self._draw_line(debug.center_line, 0.0, 1.0, width, height, "#e11d48", 4)
-        self._draw_line(debug.center_line, 0.0, -1.0, width, height, "#93c5fd", 2, dash=(6, 4))
+        if estimate.found:
+            left_line = blend_line(self.preview_left_line, debug.left_line, keep_ratio=0.7)
+            right_line = blend_line(self.preview_right_line, debug.right_line, keep_ratio=0.7)
+            center_line = blend_line(self.preview_center_line, debug.center_line, keep_ratio=0.7)
+            center_y = float(center_line[1]) if center_line is not None else float(estimate.center_y)
+            heading_deg = math.degrees(math.atan(center_line[0])) if center_line is not None else float(estimate.heading_rad) * 180.0 / 3.141592653589793
+            center_jump = abs(center_y - self.preview_center_y) if self.preview_center_line is not None else 0.0
+            heading_jump = abs(heading_deg - self.preview_heading_deg) if self.preview_center_line is not None else 0.0
+            if self.preview_center_line is not None and center_jump > 0.03:
+                center_line = self.preview_center_line
+                left_line = self.preview_left_line
+                right_line = self.preview_right_line
+            elif self.preview_center_line is not None and heading_jump > 5.0:
+                center_line = self.preview_center_line
+                left_line = self.preview_left_line
+                right_line = self.preview_right_line
+            self.preview_left_line = left_line
+            self.preview_right_line = right_line
+            self.preview_center_line = center_line
+            self.preview_center_y = center_y
+            self.preview_heading_deg = heading_deg
+            debug.left_line = left_line
+            debug.right_line = right_line
+            debug.center_line = center_line
+
+        now = time.monotonic()
+        current_scan_points_count = len(debug.web_points) if debug.web_points is not None else 0
+        display_hold = False
+        lidar_display_timeout = False
+        display_hold_age_sec = 0.0
+
+        if current_scan_points_count > 0:
+            self.last_display_points = debug.web_points
+            self.last_display_left_points = debug.left_points
+            self.last_display_right_points = debug.right_points
+            self.last_display_center_points = debug.center_points
+            self.last_display_virtual_left_points = debug.virtual_left_points
+            self.last_display_virtual_right_points = debug.virtual_right_points
+            self.last_display_left_line = debug.left_line
+            self.last_display_right_line = debug.right_line
+            self.last_display_center_line = debug.center_line
+            self.last_display_time = now
+            draw_points = debug.web_points
+            draw_left_points = debug.left_points
+            draw_right_points = debug.right_points
+            draw_center_points = debug.center_points
+            draw_virtual_left_points = debug.virtual_left_points
+            draw_virtual_right_points = debug.virtual_right_points
+            draw_left_line = debug.left_line
+            draw_right_line = debug.right_line
+            draw_center_line = debug.center_line
+        else:
+            display_hold_age_sec = now - self.last_display_time if self.last_display_time > 0.0 else float("inf")
+            if self.last_display_time > 0.0 and display_hold_age_sec < 0.5:
+                display_hold = True
+                draw_points = self.last_display_points
+                draw_left_points = self.last_display_left_points
+                draw_right_points = self.last_display_right_points
+                draw_center_points = self.last_display_center_points
+                draw_virtual_left_points = self.last_display_virtual_left_points
+                draw_virtual_right_points = self.last_display_virtual_right_points
+                draw_left_line = self.last_display_left_line
+                draw_right_line = self.last_display_right_line
+                draw_center_line = self.last_display_center_line
+            else:
+                lidar_display_timeout = True
+                draw_points = []
+                draw_left_points = []
+                draw_right_points = []
+                draw_center_points = []
+                draw_virtual_left_points = []
+                draw_virtual_right_points = []
+                draw_left_line = None
+                draw_right_line = None
+                draw_center_line = None
+
+        last_display_points_count = len(self.last_display_points) if self.last_display_points is not None else 0
+        age_text = f"{display_hold_age_sec:.2f}s" if (display_hold or lidar_display_timeout) and self.last_display_time > 0.0 else "-"
+        self.display_state_var.set(
+            f"display_hold: {'true' if display_hold else 'false'}   "
+            f"points: {current_scan_points_count}   last points age: {age_text}"
+        )
+
+        self._draw_points(draw_points, width, height, "#475569", 2)
+        self._draw_points(draw_left_points, width, height, "#22c55e", 3)
+        self._draw_points(draw_right_points, width, height, "#f97316", 3)
+        self._draw_points(draw_center_points, width, height, "#f43f5e", 3)
+        self._draw_line(getattr(debug, "candidate_left_line", None), 0.15, 1.6, width, height, "#64748b", 1, dash=(4, 4))
+        self._draw_line(getattr(debug, "candidate_right_line", None), 0.15, 1.6, width, height, "#64748b", 1, dash=(4, 4))
+        self._draw_line(draw_left_line, 0.15, 1.6, width, height, "#16a34a", 2)
+        self._draw_line(draw_right_line, 0.15, 1.6, width, height, "#ea580c", 2)
+        self._draw_line_from_points(draw_virtual_left_points, width, height, "#86efac", 2, dash=(6, 4))
+        self._draw_line_from_points(draw_virtual_right_points, width, height, "#fdba74", 2, dash=(6, 4))
+        self._draw_line(draw_center_line, 0.0, 1.0, width, height, "#e11d48", 4)
+        self._draw_line(draw_center_line, 0.0, -1.0, width, height, "#93c5fd", 2, dash=(6, 4))
+
+        self.latest_debug_payload.update(
+            {
+                "current_scan_points_count": current_scan_points_count,
+                "last_display_points_count": last_display_points_count,
+                "display_hold": display_hold,
+                "display_hold_age_sec": 0.0 if not display_hold else display_hold_age_sec,
+                "lidar_display_timeout": lidar_display_timeout,
+            }
+        )
 
     def _draw_axes(self, width: int, height: int) -> None:
         origin_x = width * 0.5
@@ -698,7 +863,7 @@ class PlantLidarGUI:
         meters_to_pixels = self._meters_to_pixels(width, height)
         robot_center_x = width * 0.5
         robot_center_y = self._robot_center_y(height)
-        px = robot_center_x - y_m * meters_to_pixels
+        px = robot_center_x + y_m * meters_to_pixels
         py = robot_center_y - x_m * meters_to_pixels
         return px, py
 

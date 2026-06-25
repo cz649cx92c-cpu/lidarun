@@ -18,9 +18,9 @@ class RowFollowerConfig:
     min_row_width: float = 0.45
     max_row_width: float = 0.80
     lookahead_x: float = 0.60
-    forward_min: float = 0.15
+    forward_min: float = 0.25
     forward_max: float = 1.20
-    lateral_limit: float = 0.75
+    lateral_limit: float = 0.60
     range_min: float = 0.05
     range_max: float = 6.0
     bin_size: float = 0.20
@@ -39,6 +39,7 @@ class RowFollowerConfig:
     lidar_yaw_correction_deg: float = 0.0
     lidar_x_offset_m: float = 0.0
     lidar_y_offset_m: float = 0.0
+    boundary_max_gap_x: float = 0.45
 
 
 @dataclass
@@ -59,6 +60,25 @@ class RowEstimate:
     left_line: tuple[float, float] | None = None
     right_line: tuple[float, float] | None = None
     center_line: tuple[float, float] | None = None
+    raw_points_count: int = 0
+    filtered_points_count: int = 0
+    left_points_count: int = 0
+    right_points_count: int = 0
+    center_jump: float = 0.0
+    heading_jump_deg: float = 0.0
+    center_jump_rejected: bool = False
+    heading_jump_rejected: bool = False
+    left_valid: bool = False
+    right_valid: bool = False
+    left_reject_reason: str = ""
+    right_reject_reason: str = ""
+    parallel_angle_diff_deg: float = 0.0
+    width_error_m: float = 0.0
+    left_residual_median: float = 0.0
+    right_residual_median: float = 0.0
+    left_consecutive_bins: int = 0
+    right_consecutive_bins: int = 0
+    boundary_source: str = ""
 
 
 @dataclass
@@ -75,6 +95,27 @@ class RowDebugData:
     left_line: tuple[float, float] | None = None
     right_line: tuple[float, float] | None = None
     center_line: tuple[float, float] | None = None
+    candidate_left_line: tuple[float, float] | None = None
+    candidate_right_line: tuple[float, float] | None = None
+
+
+def _empty_debug(raw_points: np.ndarray, web_points: np.ndarray, points: np.ndarray) -> RowDebugData:
+    return RowDebugData(
+        raw_points=raw_points,
+        web_points=web_points,
+        points=points,
+        left_points=np.empty((0, 2), dtype=np.float64),
+        right_points=np.empty((0, 2), dtype=np.float64),
+        center_points=np.empty((0, 2), dtype=np.float64),
+        virtual_left_points=np.empty((0, 2), dtype=np.float64),
+        virtual_right_points=np.empty((0, 2), dtype=np.float64),
+        virtual_center_points=np.empty((0, 2), dtype=np.float64),
+        left_line=None,
+        right_line=None,
+        center_line=None,
+        candidate_left_line=None,
+        candidate_right_line=None,
+    )
 
 
 def _exclude_robot_frame(points: np.ndarray) -> np.ndarray:
@@ -143,6 +184,10 @@ def transform_lidar_points(
 
 def scan_to_points(scan, cfg: RowFollowerConfig) -> np.ndarray:
     raw_points = raw_scan_to_points(scan, cfg)
+    return filter_points_for_row(raw_points, cfg)
+
+
+def filter_points_for_row(raw_points: np.ndarray, cfg: RowFollowerConfig) -> np.ndarray:
     if raw_points.size == 0:
         return np.empty((0, 2), dtype=np.float64)
     x = raw_points[:, 0]
@@ -194,26 +239,93 @@ def _fit_line(points: np.ndarray) -> tuple[float, float] | None:
     return (float(coeffs[0]), float(coeffs[1]))
 
 
-def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tuple[RowEstimate, RowDebugData]:
-    raw_points = raw_scan_to_points(scan, cfg)
-    web_points = _downsample_points(_exclude_robot_frame(raw_points), max_points=180)
-    points = scan_to_points(scan, cfg)
-    empty = RowDebugData(
-        raw_points=raw_points,
-        web_points=web_points,
-        points=points,
-        left_points=np.empty((0, 2), dtype=np.float64),
-        right_points=np.empty((0, 2), dtype=np.float64),
-        center_points=np.empty((0, 2), dtype=np.float64),
-        virtual_left_points=np.empty((0, 2), dtype=np.float64),
-        virtual_right_points=np.empty((0, 2), dtype=np.float64),
-        virtual_center_points=np.empty((0, 2), dtype=np.float64),
-        left_line=None,
-        right_line=None,
-        center_line=None,
+def _line_stats(points: np.ndarray, line: tuple[float, float] | None, bin_size: float) -> tuple[float, int, float, float]:
+    if points is None or len(points) == 0 or line is None:
+        return float("inf"), 0, float("inf"), 0.0
+    a, b = line
+    residuals = np.abs(points[:, 1] - (a * points[:, 0] + b))
+    xs = np.sort(points[:, 0])
+    gaps = np.diff(xs) if len(xs) >= 2 else np.asarray([], dtype=np.float64)
+    max_gap = float(np.max(gaps)) if gaps.size else float("inf")
+    line_length = float(xs[-1] - xs[0]) if len(xs) >= 2 else 0.0
+    consecutive = 1 if len(xs) > 0 else 0
+    best = consecutive
+    for gap in gaps:
+        if gap <= float(bin_size) * 1.25:
+            consecutive += 1
+        else:
+            best = max(best, consecutive)
+            consecutive = 1
+    best = max(best, consecutive)
+    return float(np.median(residuals)), int(best), max_gap, line_length
+
+
+def _validate_side(points: np.ndarray, line: tuple[float, float] | None, bin_size: float) -> tuple[bool, str, float, int, float, float]:
+    residual_median, consecutive_bins, max_gap_x, line_length = _line_stats(points, line, bin_size)
+    if points is None or len(points) < 4:
+        return False, "too_few_points", residual_median, consecutive_bins, max_gap_x, line_length
+    if consecutive_bins < 3:
+        return False, "too_few_consecutive_bins", residual_median, consecutive_bins, max_gap_x, line_length
+    if residual_median >= 0.04:
+        return False, "high_residual", residual_median, consecutive_bins, max_gap_x, line_length
+    if max_gap_x > max(0.45, float(bin_size) * 2.25):
+        return False, "gap_too_large", residual_median, consecutive_bins, max_gap_x, line_length
+    if line_length <= 0.35:
+        return False, "line_too_short", residual_median, consecutive_bins, max_gap_x, line_length
+    return True, "", residual_median, consecutive_bins, max_gap_x, line_length
+
+
+def _soft_side_ok(
+    points: np.ndarray,
+    reject_reason: str,
+    residual_median: float,
+    consecutive_bins: int,
+) -> bool:
+    if points is None or len(points) < 4:
+        return False
+    if residual_median >= 0.04:
+        return False
+    if consecutive_bins < 3:
+        return False
+    return reject_reason in {"gap_too_large", "too_few_consecutive_bins"}
+
+
+def blend_line(
+    previous: tuple[float, float] | None,
+    current: tuple[float, float] | None,
+    keep_ratio: float = 0.7,
+) -> tuple[float, float] | None:
+    if current is None:
+        return previous
+    if previous is None:
+        return current
+    keep = max(0.0, min(1.0, float(keep_ratio)))
+    new_ratio = 1.0 - keep
+    return (
+        keep * float(previous[0]) + new_ratio * float(current[0]),
+        keep * float(previous[1]) + new_ratio * float(current[1]),
     )
+
+
+def estimate_row_from_points(
+    raw_points: np.ndarray,
+    cfg: RowFollowerConfig,
+    last_good_row_width: float,
+) -> tuple[RowEstimate, RowDebugData]:
+    web_points = _downsample_points(_exclude_robot_frame(raw_points), max_points=180)
+    points = filter_points_for_row(raw_points, cfg)
+    empty = _empty_debug(raw_points, web_points, points)
     if len(points) < int(cfg.min_points):
-        return RowEstimate(found=False, mode="too_few_points", reject_reason="too_few_points"), empty
+        return (
+            RowEstimate(
+                found=False,
+                mode="too_few_points",
+                reject_reason="too_few_points",
+                raw_points_count=int(len(raw_points)),
+                filtered_points_count=int(len(points)),
+            ),
+            empty,
+        )
 
     safe_inner = _safe_inner_limit(cfg)
     del last_good_row_width
@@ -266,25 +378,80 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
 
     left_points = np.asarray(left_samples, dtype=np.float64) if left_samples else np.empty((0, 2), dtype=np.float64)
     right_points = np.asarray(right_samples, dtype=np.float64) if right_samples else np.empty((0, 2), dtype=np.float64)
-    left_line = _fit_line(left_points)
-    right_line = _fit_line(right_points)
+    candidate_left_line = _fit_line(left_points)
+    candidate_right_line = _fit_line(right_points)
+    left_line = candidate_left_line
+    right_line = candidate_right_line
+    left_valid, left_reject_reason, left_residual_median, left_consecutive_bins, _left_max_gap_x, _left_line_length = _validate_side(
+        left_points, left_line, float(cfg.bin_size)
+    )
+    right_valid, right_reject_reason, right_residual_median, right_consecutive_bins, _right_max_gap_x, _right_line_length = _validate_side(
+        right_points, right_line, float(cfg.bin_size)
+    )
+    parallel_angle_diff_deg = 0.0
+    width_error_m = 0.0
+
+    if left_valid and right_valid and left_line is not None and right_line is not None:
+        parallel_angle_diff_deg = abs(math.degrees(math.atan(left_line[0])) - math.degrees(math.atan(right_line[0])))
+        if parallel_angle_diff_deg > 10.0:
+            if left_residual_median <= right_residual_median:
+                right_valid = False
+                right_reject_reason = "not_parallel"
+                right_line = None
+            else:
+                left_valid = False
+                left_reject_reason = "not_parallel"
+                left_line = None
+        if left_valid and right_valid and left_line is not None and right_line is not None:
+            sample_xs = np.linspace(max(float(cfg.forward_min), 0.3), min(float(cfg.forward_max), 1.1), num=4)
+            width_errors = []
+            for x in sample_xs:
+                width_i = abs((left_line[0] * x + left_line[1]) - (right_line[0] * x + right_line[1]))
+                width_errors.append(abs(width_i - row_width_ref))
+            width_error_m = float(max(width_errors)) if width_errors else 0.0
+            if width_error_m > 0.10:
+                if left_residual_median <= right_residual_median:
+                    right_valid = False
+                    right_reject_reason = "width_mismatch"
+                    right_line = None
+                else:
+                    left_valid = False
+                    left_reject_reason = "width_mismatch"
+                    left_line = None
+
+    # If strict dual-side validation rejects both sides, but one side is still geometrically
+    # usable, degrade to a single-side solution instead of forcing a full stop.
+    if not left_valid and not right_valid:
+        left_soft_ok = _soft_side_ok(left_points, left_reject_reason, left_residual_median, left_consecutive_bins)
+        right_soft_ok = _soft_side_ok(right_points, right_reject_reason, right_residual_median, right_consecutive_bins)
+        if left_soft_ok or right_soft_ok:
+            if left_soft_ok and right_soft_ok:
+                if left_residual_median <= right_residual_median:
+                    left_valid = True
+                    left_reject_reason = ""
+                    right_line = None
+                else:
+                    right_valid = True
+                    right_reject_reason = ""
+                    left_line = None
+            elif left_soft_ok:
+                left_valid = True
+                left_reject_reason = ""
+                right_line = None
+            else:
+                right_valid = True
+                right_reject_reason = ""
+                left_line = None
 
     if not candidate_centers:
         reject_reason = reject_reasons[-1] if reject_reasons else "no_candidates"
-        debug = RowDebugData(
-            raw_points=raw_points,
-            web_points=web_points,
-            points=points,
-            left_points=left_points,
-            right_points=right_points,
-            center_points=np.empty((0, 2), dtype=np.float64),
-            virtual_left_points=np.empty((0, 2), dtype=np.float64),
-            virtual_right_points=np.empty((0, 2), dtype=np.float64),
-            virtual_center_points=np.empty((0, 2), dtype=np.float64),
-            left_line=left_line,
-            right_line=right_line,
-            center_line=None,
-        )
+        debug = _empty_debug(raw_points, web_points, points)
+        debug.left_points = left_points
+        debug.right_points = right_points
+        debug.candidate_left_line = candidate_left_line
+        debug.candidate_right_line = candidate_right_line
+        debug.left_line = left_line
+        debug.right_line = right_line
         return (
             RowEstimate(
                 found=False,
@@ -292,6 +459,21 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
                 right_bins=right_bins,
                 mode="no_edges",
                 reject_reason=reject_reason,
+                raw_points_count=int(len(raw_points)),
+                filtered_points_count=int(len(points)),
+                left_points_count=int(len(left_points)),
+                right_points_count=int(len(right_points)),
+                left_valid=left_valid,
+                right_valid=right_valid,
+                left_reject_reason=left_reject_reason,
+                right_reject_reason=right_reject_reason,
+                parallel_angle_diff_deg=parallel_angle_diff_deg,
+                width_error_m=width_error_m,
+                left_residual_median=left_residual_median if np.isfinite(left_residual_median) else 0.0,
+                right_residual_median=right_residual_median if np.isfinite(right_residual_median) else 0.0,
+                left_consecutive_bins=left_consecutive_bins,
+                right_consecutive_bins=right_consecutive_bins,
+                boundary_source="reject",
             ),
             debug,
         )
@@ -302,12 +484,12 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
     raw_center_y = _weighted_median(center_values, weights)
     row_width = row_width_ref
 
-    mode = "single_side"
-    if left_bins >= int(cfg.min_bins) and right_bins >= int(cfg.min_bins):
+    mode = "reject"
+    if left_valid and right_valid:
         mode = "both_sides"
-    elif left_bins >= int(cfg.min_bins):
+    elif left_valid:
         mode = "left_only"
-    elif right_bins >= int(cfg.min_bins):
+    elif right_valid:
         mode = "right_only"
     effective_mode = mode
 
@@ -322,18 +504,6 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         virtual_left_points = right_points.copy()
         virtual_left_points[:, 1] += row_width
         virtual_center_points = np.column_stack((right_points[:, 0], right_points[:, 1] + 0.5 * row_width))
-    elif mode == "single_side":
-        if len(left_points) > 0 and len(right_points) == 0:
-            effective_mode = "left_only"
-            virtual_right_points = left_points.copy()
-            virtual_right_points[:, 1] -= row_width
-            virtual_center_points = np.column_stack((left_points[:, 0], left_points[:, 1] - 0.5 * row_width))
-        elif len(right_points) > 0 and len(left_points) == 0:
-            effective_mode = "right_only"
-            virtual_left_points = right_points.copy()
-            virtual_left_points[:, 1] += row_width
-            virtual_center_points = np.column_stack((right_points[:, 0], right_points[:, 1] + 0.5 * row_width))
-
     center_fit_points = candidates[:, :2]
     if effective_mode in {"left_only", "right_only"} and len(virtual_center_points) >= 2:
         center_fit_points = virtual_center_points
@@ -345,6 +515,60 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         center_line = (right_line[0], right_line[1] + 0.5 * row_width)
         left_line = (right_line[0], right_line[1] + row_width)
     heading_rad = float(math.atan(center_line[0])) if center_line is not None else 0.0
+    reference_x = max(float(cfg.forward_min), min(float(cfg.forward_max), float(cfg.lookahead_x)))
+    center_y_ref = float(center_line[0] * reference_x + center_line[1]) if center_line is not None else raw_center_y
+
+    if effective_mode == "reject" or center_line is None:
+        debug = RowDebugData(
+            raw_points=raw_points,
+            web_points=web_points,
+            points=points,
+            left_points=left_points,
+            right_points=right_points,
+            center_points=candidates[:, :2],
+            virtual_left_points=virtual_left_points,
+            virtual_right_points=virtual_right_points,
+            virtual_center_points=virtual_center_points,
+            left_line=left_line if left_valid else None,
+            right_line=right_line if right_valid else None,
+            center_line=None,
+            candidate_left_line=candidate_left_line,
+            candidate_right_line=candidate_right_line,
+        )
+        return (
+            RowEstimate(
+                found=False,
+                raw_center_y=center_y_ref,
+                row_width=row_width,
+                left_bins=left_bins,
+                right_bins=right_bins,
+                candidate_bins=len(candidates),
+                mode="reject",
+                reject_reason="no_valid_boundary",
+                warning="reject",
+                center_points=candidates[:, :2],
+                effective_mode="reject",
+                left_line=left_line if left_valid else None,
+                right_line=right_line if right_valid else None,
+                center_line=None,
+                raw_points_count=int(len(raw_points)),
+                filtered_points_count=int(len(points)),
+                left_points_count=int(len(left_points)),
+                right_points_count=int(len(right_points)),
+                left_valid=left_valid,
+                right_valid=right_valid,
+                left_reject_reason=left_reject_reason,
+                right_reject_reason=right_reject_reason,
+                parallel_angle_diff_deg=parallel_angle_diff_deg,
+                width_error_m=width_error_m,
+                left_residual_median=left_residual_median if np.isfinite(left_residual_median) else 0.0,
+                right_residual_median=right_residual_median if np.isfinite(right_residual_median) else 0.0,
+                left_consecutive_bins=left_consecutive_bins,
+                right_consecutive_bins=right_consecutive_bins,
+                boundary_source="reject",
+            ),
+            debug,
+        )
 
     jump_limit = float(cfg.center_jump_reject if effective_mode == "both_sides" else cfg.one_side_center_jump_reject)
     warning = ""
@@ -364,11 +588,13 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
             left_line=left_line,
             right_line=right_line,
             center_line=center_line,
+            candidate_left_line=candidate_left_line,
+            candidate_right_line=candidate_right_line,
         )
         return (
             RowEstimate(
                 found=False,
-                raw_center_y=raw_center_y,
+                raw_center_y=center_y_ref,
                 row_width=row_width,
                 left_bins=left_bins,
                 right_bins=right_bins,
@@ -381,14 +607,29 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
                 left_line=left_line,
                 right_line=right_line,
                 center_line=center_line,
+                raw_points_count=int(len(raw_points)),
+                filtered_points_count=int(len(points)),
+                left_points_count=int(len(left_points)),
+                right_points_count=int(len(right_points)),
+                left_valid=left_valid,
+                right_valid=right_valid,
+                left_reject_reason=left_reject_reason,
+                right_reject_reason=right_reject_reason,
+                parallel_angle_diff_deg=parallel_angle_diff_deg,
+                width_error_m=width_error_m,
+                left_residual_median=left_residual_median if np.isfinite(left_residual_median) else 0.0,
+                right_residual_median=right_residual_median if np.isfinite(right_residual_median) else 0.0,
+                left_consecutive_bins=left_consecutive_bins,
+                right_consecutive_bins=right_consecutive_bins,
+                boundary_source=effective_mode,
             ),
             debug,
         )
 
     estimate = RowEstimate(
         found=True,
-        center_y=raw_center_y,
-        raw_center_y=raw_center_y,
+        center_y=center_y_ref,
+        raw_center_y=center_y_ref,
         heading_rad=heading_rad,
         row_width=row_width,
         left_bins=left_bins,
@@ -402,6 +643,21 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         left_line=left_line,
         right_line=right_line,
         center_line=center_line,
+        raw_points_count=int(len(raw_points)),
+        filtered_points_count=int(len(points)),
+        left_points_count=int(len(left_points)),
+        right_points_count=int(len(right_points)),
+        left_valid=left_valid,
+        right_valid=right_valid,
+        left_reject_reason=left_reject_reason,
+        right_reject_reason=right_reject_reason,
+        parallel_angle_diff_deg=parallel_angle_diff_deg,
+        width_error_m=width_error_m,
+        left_residual_median=left_residual_median if np.isfinite(left_residual_median) else 0.0,
+        right_residual_median=right_residual_median if np.isfinite(right_residual_median) else 0.0,
+        left_consecutive_bins=left_consecutive_bins,
+        right_consecutive_bins=right_consecutive_bins,
+        boundary_source=effective_mode,
     )
     debug = RowDebugData(
         raw_points=raw_points,
@@ -416,5 +672,12 @@ def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tu
         left_line=left_line,
         right_line=right_line,
         center_line=center_line,
+        candidate_left_line=candidate_left_line,
+        candidate_right_line=candidate_right_line,
     )
     return estimate, debug
+
+
+def estimate_row(scan, cfg: RowFollowerConfig, last_good_row_width: float) -> tuple[RowEstimate, RowDebugData]:
+    raw_points = raw_scan_to_points(scan, cfg)
+    return estimate_row_from_points(raw_points, cfg, last_good_row_width)
