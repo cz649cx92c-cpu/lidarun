@@ -40,6 +40,7 @@ class RowFollowerConfig:
     lidar_x_offset_m: float = 0.0
     lidar_y_offset_m: float = 0.0
     boundary_max_gap_x: float = 0.45
+    boundary_width_tolerance_m: float = 0.0
 
 
 @dataclass
@@ -331,6 +332,7 @@ def estimate_row_from_points(
     del last_good_row_width
     row_width_ref = float(cfg.row_width)
     candidate_centers: list[list[float]] = []
+    paired_center_samples: list[list[float]] = []
     left_samples: list[list[float]] = []
     right_samples: list[list[float]] = []
     reject_reasons: list[str] = []
@@ -365,6 +367,7 @@ def estimate_row_from_points(
         if left_inner_y is not None and right_inner_y is not None:
             center_y = 0.5 * (left_inner_y + right_inner_y)
             candidate_centers.append([x_mid, center_y, row_width_ref, 2.0])
+            paired_center_samples.append([x_mid, center_y])
         elif left_inner_y is not None:
             center_y = float(left_inner_y - 0.5 * row_width_ref)
             candidate_centers.append([x_mid, center_y, row_width_ref, 1.0])
@@ -409,7 +412,7 @@ def estimate_row_from_points(
                 width_i = abs((left_line[0] * x + left_line[1]) - (right_line[0] * x + right_line[1]))
                 width_errors.append(abs(width_i - row_width_ref))
             width_error_m = float(max(width_errors)) if width_errors else 0.0
-            if width_error_m > 0.10:
+            if float(cfg.boundary_width_tolerance_m) > 0.0 and width_error_m > float(cfg.boundary_width_tolerance_m):
                 if left_residual_median <= right_residual_median:
                     right_valid = False
                     right_reject_reason = "width_mismatch"
@@ -478,12 +481,6 @@ def estimate_row_from_points(
             debug,
         )
 
-    candidates = np.asarray(candidate_centers, dtype=np.float64)
-    center_values = candidates[:, 1]
-    weights = candidates[:, 3]
-    raw_center_y = _weighted_median(center_values, weights)
-    row_width = row_width_ref
-
     mode = "reject"
     if left_valid and right_valid:
         mode = "both_sides"
@@ -493,6 +490,7 @@ def estimate_row_from_points(
         mode = "right_only"
     effective_mode = mode
 
+    row_width = row_width_ref
     virtual_left_points = np.empty((0, 2), dtype=np.float64)
     virtual_right_points = np.empty((0, 2), dtype=np.float64)
     virtual_center_points = np.empty((0, 2), dtype=np.float64)
@@ -504,9 +502,17 @@ def estimate_row_from_points(
         virtual_left_points = right_points.copy()
         virtual_left_points[:, 1] += row_width
         virtual_center_points = np.column_stack((right_points[:, 0], right_points[:, 1] + 0.5 * row_width))
-    center_fit_points = candidates[:, :2]
-    if effective_mode in {"left_only", "right_only"} and len(virtual_center_points) >= 2:
+    paired_center_points = (
+        np.asarray(paired_center_samples, dtype=np.float64)
+        if paired_center_samples
+        else np.empty((0, 2), dtype=np.float64)
+    )
+    if effective_mode == "both_sides" and len(paired_center_points) >= 2:
+        center_fit_points = paired_center_points
+    elif effective_mode in {"left_only", "right_only"} and len(virtual_center_points) >= 2:
         center_fit_points = virtual_center_points
+    else:
+        center_fit_points = np.empty((0, 2), dtype=np.float64)
     center_line = _fit_line(center_fit_points)
     if effective_mode == "left_only" and left_line is not None:
         center_line = (left_line[0], left_line[1] - 0.5 * row_width)
@@ -514,9 +520,23 @@ def estimate_row_from_points(
     elif effective_mode == "right_only" and right_line is not None:
         center_line = (right_line[0], right_line[1] + 0.5 * row_width)
         left_line = (right_line[0], right_line[1] + row_width)
+    center_points = center_fit_points
+    if center_line is not None and len(center_points) == 0:
+        sample_xs = np.linspace(max(float(cfg.forward_min), 0.3), min(float(cfg.forward_max), 1.1), num=4)
+        center_points = np.asarray(
+            [[x, center_line[0] * x + center_line[1]] for x in sample_xs],
+            dtype=np.float64,
+        )
+    if len(center_points) > 0:
+        raw_center_y = _weighted_median(center_points[:, 1], np.ones(len(center_points), dtype=np.float64))
+    else:
+        raw_center_y = 0.0
     heading_rad = float(math.atan(center_line[0])) if center_line is not None else 0.0
-    reference_x = max(float(cfg.forward_min), min(float(cfg.forward_max), float(cfg.lookahead_x)))
-    center_y_ref = float(center_line[0] * reference_x + center_line[1]) if center_line is not None else raw_center_y
+    # Control should use the centerline offset at the vehicle frame origin (x=0),
+    # not a lookahead point. This keeps lateral distance and heading separated:
+    # distance is the intercept b, heading is atan(a).
+    reference_x = 0.0
+    center_y_ref = float(center_line[1]) if center_line is not None else raw_center_y
 
     if effective_mode == "reject" or center_line is None:
         debug = RowDebugData(
@@ -525,7 +545,7 @@ def estimate_row_from_points(
             points=points,
             left_points=left_points,
             right_points=right_points,
-            center_points=candidates[:, :2],
+            center_points=center_points,
             virtual_left_points=virtual_left_points,
             virtual_right_points=virtual_right_points,
             virtual_center_points=virtual_center_points,
@@ -542,11 +562,11 @@ def estimate_row_from_points(
                 row_width=row_width,
                 left_bins=left_bins,
                 right_bins=right_bins,
-                candidate_bins=len(candidates),
+                candidate_bins=len(candidate_centers),
                 mode="reject",
                 reject_reason="no_valid_boundary",
                 warning="reject",
-                center_points=candidates[:, :2],
+                center_points=center_points,
                 effective_mode="reject",
                 left_line=left_line if left_valid else None,
                 right_line=right_line if right_valid else None,
@@ -581,7 +601,7 @@ def estimate_row_from_points(
             points=points,
             left_points=left_points,
             right_points=right_points,
-            center_points=candidates[:, :2],
+            center_points=center_points,
             virtual_left_points=virtual_left_points,
             virtual_right_points=virtual_right_points,
             virtual_center_points=virtual_center_points,
@@ -598,7 +618,7 @@ def estimate_row_from_points(
                 row_width=row_width,
                 left_bins=left_bins,
                 right_bins=right_bins,
-                candidate_bins=len(candidates),
+                candidate_bins=len(candidate_centers),
                 mode="jump_reject",
                 reject_reason="center_jump_too_large",
                 warning=warning,
@@ -634,11 +654,11 @@ def estimate_row_from_points(
         row_width=row_width,
         left_bins=left_bins,
         right_bins=right_bins,
-        candidate_bins=len(candidates),
+        candidate_bins=len(candidate_centers),
         mode=mode,
         reject_reason="",
         warning=warning,
-        center_points=candidates[:, :2],
+        center_points=center_points,
         effective_mode=effective_mode,
         left_line=left_line,
         right_line=right_line,
@@ -665,7 +685,7 @@ def estimate_row_from_points(
         points=points,
         left_points=left_points,
         right_points=right_points,
-        center_points=candidates[:, :2],
+        center_points=center_points,
         virtual_left_points=virtual_left_points,
         virtual_right_points=virtual_right_points,
         virtual_center_points=virtual_center_points,
