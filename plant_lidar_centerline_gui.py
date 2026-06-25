@@ -410,7 +410,7 @@ class PlantLidarGUI:
             + f" --reverse-sign-hold-error-y 0.0"
             + f" --k-reverse-lat 25.0"
             + f" --k-reverse-heading 0.03"
-            + f" --reverse-steer-sign 1.0"
+            + f" --reverse-steer-sign -1.0"
             + (" --reverse" if reverse else "")
         )
         return ["bash", "-lc", cmd]

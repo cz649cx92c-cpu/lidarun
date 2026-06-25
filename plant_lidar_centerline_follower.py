@@ -627,14 +627,18 @@ class PlantRowFollower(Node):
         target_speed = float(self.args.speed)
         center_y_target = float(self.args.center_y_target)
         line_fit = getattr(estimate, "center_line", None)
-        effective_lookahead_x = 0.0
+        effective_lookahead_x = float(self.args.reverse_lookahead_x if bool(self.args.reverse) else self.args.forward_lookahead_x)
         target_y = float(estimate.center_y)
         center_y_direct_error = float(estimate.center_y)
         direct_error_y = float(center_y_direct_error - center_y_target)
         reverse_line_error_y = float(direct_error_y)
-        error_y = float(direct_error_y)
+        track_x = effective_lookahead_x
+        line_y_at_track = float(estimate.center_y)
+        track_error_y = float(direct_error_y)
+        error_y = float(track_error_y)
         heading_error = float(math.atan(line_fit[0])) if line_fit is not None else float(estimate.heading_rad)
-        heading_deg = math.degrees(heading_error)
+        heading_error_deg = math.degrees(heading_error)
+        heading_deg = heading_error_deg
         raw_center_y = float(estimate.raw_center_y)
         reverse = bool(self.args.reverse)
         stop_reason = ""
@@ -656,6 +660,11 @@ class PlantRowFollower(Node):
         reverse_control_transform = reverse
         display_frame = "real_vehicle_frame"
         control_frame = "reverse_centerline_track" if reverse else "normal_forward"
+        target_wz_deg = 0.0
+        limited_wz_deg = 0.0
+        wz_delta_limited = False
+        lat_term_deg = 0.0
+        heading_term_deg = 0.0
 
         if abs(error_y) <= float(self.args.control_deadband_y):
             error_y = 0.0
@@ -676,23 +685,29 @@ class PlantRowFollower(Node):
             wz_raw = 0.0
         elif reverse:
             vx = -abs(target_speed)
-            k_lat_eff = float(self.args.k_reverse_lat)
-            k_heading_eff = float(self.args.k_reverse_heading)
-            max_wz_deg = min(abs(float(self.args.reverse_max_wz_deg)), 5.0)
+            k_lat_eff = 24.0
+            k_heading_eff = 0.50
+            max_wz_deg = min(5.0, abs(float(self.args.reverse_max_wz_deg)))
             if mode in {"left_only", "right_only"}:
-                max_wz_deg = min(abs(float(self.args.reverse_one_side_max_wz_deg)), 5.0)
+                max_wz_deg = min(5.0, abs(float(self.args.reverse_one_side_max_wz_deg)))
                 if abs(raw_center_y) > float(self.args.raw_center_out_of_range):
                     warning = "large_one_side_center"
             max_wz_rad = math.radians(max_wz_deg)
-            error_y = direct_error_y
-            error_source = "direct_center"
+            error_source = "track_error"
             if line_fit is not None:
+                track_x = float(self.args.reverse_lookahead_x)
+                line_y_at_track = float(line_fit[0] * track_x + line_fit[1])
+                track_error_y = float(line_y_at_track - center_y_target)
+                error_y = track_error_y
                 heading_error = float(math.atan(line_fit[0]))
-                heading_deg = math.degrees(heading_error)
-            reverse_lat_term_deg = active_reverse_steer_sign * (float(self.args.k_reverse_lat) * error_y)
-            reverse_heading_term_deg = active_reverse_steer_sign * (float(self.args.k_reverse_heading) * heading_deg)
+                heading_error_deg = math.degrees(heading_error)
+                heading_deg = heading_error_deg
+            reverse_lat_term_deg = active_reverse_steer_sign * (k_lat_eff * track_error_y)
+            reverse_heading_term_deg = active_reverse_steer_sign * (k_heading_eff * heading_error_deg)
             reverse_heading_term_applied_deg = reverse_heading_term_deg
-            if abs(error_y) >= float(self.args.reverse_heading_conflict_error_y):
+            lat_term_deg = reverse_lat_term_deg
+            heading_term_deg = reverse_heading_term_applied_deg
+            if abs(track_error_y) >= float(self.args.reverse_heading_conflict_error_y):
                 if reverse_lat_term_deg * reverse_heading_term_deg < 0.0:
                     reverse_heading_term_applied_deg = 0.0
                     reverse_heading_conflict = True
@@ -702,17 +717,17 @@ class PlantRowFollower(Node):
                         -heading_limit_deg,
                         min(heading_limit_deg, reverse_heading_term_deg),
                     )
+            heading_term_deg = reverse_heading_term_applied_deg
             base_wz_deg = reverse_lat_term_deg + reverse_heading_term_applied_deg
             reverse_wz_before_min_deg = base_wz_deg
             reverse_wz_need_turn = (
-                abs(error_y) >= float(self.args.reverse_wz_enable_error_y)
-                or abs(heading_deg) >= float(self.args.reverse_wz_enable_heading_deg)
+                abs(track_error_y) > 0.004
+                or abs(heading_error_deg) > 0.5
             )
-            target_wz_deg = 0.0
             last_wz_deg = math.degrees(float(self.last_cmd_wz))
-            allow_min_wz = abs(error_y) >= float(self.args.reverse_min_wz_error_y)
+            allow_min_wz = abs(track_error_y) >= float(self.args.reverse_min_wz_error_y)
             if (
-                abs(error_y) < float(self.args.reverse_sign_flip_guard_error_y)
+                abs(track_error_y) < float(self.args.reverse_sign_flip_guard_error_y)
                 and abs(last_wz_deg) >= float(self.args.reverse_sign_flip_guard_last_wz_deg)
                 and abs(base_wz_deg) >= 1e-6
                 and last_wz_deg * base_wz_deg < 0.0
@@ -723,8 +738,8 @@ class PlantRowFollower(Node):
                 wz_zeroed_reason = "reverse_sign_flip_guard"
             if (
                 not reverse_sign_flip_blocked
-                and abs(error_y) < float(self.args.reverse_wz_enable_error_y)
-                and abs(heading_deg) < float(self.args.reverse_wz_enable_heading_deg)
+                and abs(track_error_y) <= 0.004
+                and abs(heading_error_deg) <= 0.5
             ):
                 wz_zeroed_reason = "reverse_deadband"
             elif not reverse_sign_flip_blocked:
@@ -735,22 +750,33 @@ class PlantRowFollower(Node):
                     sign = 1.0 if base_wz_deg >= 0.0 else -1.0
                     abs_target_wz_deg = abs(base_wz_deg)
                     if allow_min_wz:
-                        abs_target_wz_deg = max(abs_target_wz_deg, abs(float(self.args.reverse_min_wz_deg)))
+                        abs_target_wz_deg = max(abs_target_wz_deg, 1.8)
                     target_wz_deg = sign * min(abs_target_wz_deg, max_wz_deg)
             reverse_wz_after_min_deg = target_wz_deg
             reverse_wz_after_limit_deg = target_wz_deg
-            final_wz_deg = target_wz_deg
-            if target_wz_deg == 0.0 and abs(error_y) < float(self.args.reverse_wz_enable_error_y):
+            last_wz_deg = math.degrees(float(self.last_cmd_wz))
+            max_delta = max(0.0, float(self.args.max_wz_delta_deg_per_cycle))
+            limited_wz_deg = max(last_wz_deg - max_delta, min(last_wz_deg + max_delta, target_wz_deg))
+            wz_delta_limited = abs(limited_wz_deg - target_wz_deg) > 1e-9
+            final_wz_deg = limited_wz_deg
+            if (
+                target_wz_deg == 0.0
+                and abs(track_error_y) <= 0.004
+                and abs(heading_error_deg) <= 0.5
+            ):
                 final_wz_deg = 0.0
             wz_raw = math.radians(target_wz_deg)
             wz = math.radians(final_wz_deg)
         else:
-            effective_lookahead_x = 0.0
             if line_fit is not None:
-                target_y = float(estimate.center_y)
-                error_y = direct_error_y
+                track_x = float(self.args.forward_lookahead_x)
+                line_y_at_track = float(line_fit[0] * track_x + line_fit[1])
+                track_error_y = float(line_y_at_track - center_y_target)
+                target_y = line_y_at_track
+                error_y = track_error_y
                 heading_error = float(math.atan(line_fit[0]))
-                heading_deg = math.degrees(heading_error)
+                heading_error_deg = math.degrees(heading_error)
+                heading_deg = heading_error_deg
             if one_side_mode:
                 max_wz_deg = min(max_wz_deg, 0.8)
                 max_wz_rad = math.radians(max_wz_deg)
@@ -766,6 +792,8 @@ class PlantRowFollower(Node):
             ):
                 heading_term_limited *= float(self.args.heading_conflict_scale)
             base_wz = k_lat_eff * error_y + heading_term_limited
+            lat_term_deg = math.degrees(k_lat_eff * error_y)
+            heading_term_deg = math.degrees(heading_term_limited)
             wz_raw = base_wz
             vx = max(float(self.args.min_speed), float(target_speed))
 
@@ -807,10 +835,19 @@ class PlantRowFollower(Node):
             suggested_center_y_target=suggested_center_y_target,
             target_y=target_y,
             effective_lookahead_x=effective_lookahead_x,
+            track_x=track_x,
+            line_y_at_track=line_y_at_track,
+            track_error_y=track_error_y,
+            heading_error_deg=heading_error_deg,
             line_slope=0.0 if line_fit is None else float(line_fit[0]),
             k_lat_eff=k_lat_eff,
             k_heading_eff=k_heading_eff,
+            lat_term_deg=lat_term_deg,
+            heading_term_deg=heading_term_deg,
             base_wz_deg=base_wz_deg,
+            target_wz_deg=target_wz_deg,
+            limited_wz_deg=limited_wz_deg,
+            wz_delta_limited=wz_delta_limited,
             wz_cmd_deg=math.degrees(wz),
             wz_raw_deg=math.degrees(wz_raw),
             wz_smoothed_deg=math.degrees(wz),
@@ -1135,12 +1172,21 @@ class PlantRowFollower(Node):
                         "filtered_center_y": round(float(self.last_debug.get("filtered_center_y", 0.0)), 4),
                         "center_y_target": round(float(self.last_debug.get("center_y_target", 0.0)), 4),
                         "center_y_direct_error": round(float(self.last_debug.get("center_y_direct_error", 0.0)), 4),
+                        "track_x": round(float(self.last_debug.get("track_x", 0.0)), 4),
+                        "line_y_at_track": round(float(self.last_debug.get("line_y_at_track", 0.0)), 4),
+                        "track_error_y": round(float(self.last_debug.get("track_error_y", 0.0)), 4),
                         "error_y_used_for_control": round(float(self.last_debug.get("error_y_used_for_control", 0.0)), 4),
                         "error_y": round(float(self.last_debug.get("error_y", 0.0)), 4),
                         "heading_deg": round(float(self.last_debug.get("heading_deg", 0.0)), 4),
+                        "heading_error_deg": round(float(self.last_debug.get("heading_error_deg", 0.0)), 4),
                         "k_lat_eff": round(float(self.last_debug.get("k_lat_eff", 0.0)), 4),
                         "k_heading_eff": round(float(self.last_debug.get("k_heading_eff", 0.0)), 4),
+                        "lat_term_deg": round(float(self.last_debug.get("lat_term_deg", 0.0)), 4),
+                        "heading_term_deg": round(float(self.last_debug.get("heading_term_deg", 0.0)), 4),
                         "base_wz_deg": round(float(self.last_debug.get("base_wz_deg", 0.0)), 4),
+                        "target_wz_deg": round(float(self.last_debug.get("target_wz_deg", 0.0)), 4),
+                        "limited_wz_deg": round(float(self.last_debug.get("limited_wz_deg", 0.0)), 4),
+                        "wz_delta_limited": bool(self.last_debug.get("wz_delta_limited", False)),
                         "wz_cmd_deg": round(float(self.last_debug.get("wz_cmd_deg", 0.0)), 4),
                         "wz_raw_deg": round(float(self.last_debug.get("wz_raw_deg", 0.0)), 4),
                         "wz_smoothed_deg": round(float(self.last_debug.get("wz_smoothed_deg", 0.0)), 4),
@@ -1316,7 +1362,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse-one-side-k-lat", type=float, default=1.0)
     parser.add_argument("--k-reverse-lat", type=float, default=25.0)
     parser.add_argument("--k-reverse-heading", type=float, default=0.03)
-    parser.add_argument("--reverse-steer-sign", type=float, default=1.0)
+    parser.add_argument("--reverse-steer-sign", type=float, default=-1.0)
     parser.add_argument("--reverse-heading-conflict-error-y", type=float, default=0.01)
     parser.add_argument("--reverse-heading-max-ratio", type=float, default=0.35)
     parser.add_argument("--reverse-error-stop", type=float, default=0.28)
@@ -1325,7 +1371,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reverse-lost-stop-sec", type=float, default=0.80)
     parser.add_argument("--reverse-lost-hold-max-wz-deg", type=float, default=1.5)
     parser.add_argument("--reverse-lost-soft-max-wz-deg", type=float, default=0.8)
-    parser.add_argument("--max-wz-delta-deg-per-cycle", type=float, default=0.4)
+    parser.add_argument("--max-wz-delta-deg-per-cycle", type=float, default=1.0)
     parser.add_argument("--enable-4t4d-steering-assist", action="store_true")
     parser.add_argument("--steering-assist-wheelbase-m", type=float, default=0.85)
     parser.add_argument("--steering-assist-gain", type=float, default=1.0)
