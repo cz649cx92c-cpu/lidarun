@@ -513,6 +513,7 @@ def estimate_row_from_points(
         center_fit_points = virtual_center_points
     else:
         center_fit_points = np.empty((0, 2), dtype=np.float64)
+    candidates = np.asarray(candidate_centers, dtype=np.float64) if candidate_centers else np.empty((0, 4), dtype=np.float64)
     center_line = _fit_line(center_fit_points)
     if effective_mode == "left_only" and left_line is not None:
         center_line = (left_line[0], left_line[1] - 0.5 * row_width)
